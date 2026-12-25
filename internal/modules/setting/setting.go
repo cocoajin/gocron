@@ -10,19 +10,13 @@ import (
 )
 
 const DefaultSection = "default"
+const DefaultDatabase = "data/gocron.db"
 
 type Setting struct {
 	Db struct {
-		Engine       string
-		Host         string
-		Port         int
-		User         string
-		Password     string
-		Database     string
-		Prefix       string
-		Charset      string
-		MaxIdleConns int
-		MaxOpenConns int
+		Engine   string
+		Database string
+		Prefix   string
 	}
 	AllowIps      string
 	AppName       string
@@ -50,15 +44,8 @@ func Read(filename string) (*Setting, error) {
 	var s Setting
 
 	s.Db.Engine = section.Key("db.engine").MustString("sqlite3")
-	s.Db.Host = section.Key("db.host").MustString("127.0.0.1")
-	s.Db.Port = section.Key("db.port").MustInt(3306)
-	s.Db.User = section.Key("db.user").MustString("")
-	s.Db.Password = section.Key("db.password").MustString("")
-	s.Db.Database = section.Key("db.database").MustString("data/gocron.db")
+	s.Db.Database = section.Key("db.database").MustString(DefaultDatabase)
 	s.Db.Prefix = section.Key("db.prefix").MustString("")
-	s.Db.Charset = section.Key("db.charset").MustString("utf8")
-	s.Db.MaxIdleConns = section.Key("db.max.idle.conns").MustInt(1)
-	s.Db.MaxOpenConns = section.Key("db.max.open.conns").MustInt(1)
 
 	s.AllowIps = section.Key("allow_ips").MustString("")
 	s.AppName = section.Key("app.name").MustString("定时任务管理系统")

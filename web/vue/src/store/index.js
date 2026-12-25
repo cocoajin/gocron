@@ -3,7 +3,7 @@ import userStorage from '../storage/user'
 
 export default createStore({
   state: {
-    hiddenNavMenu: false,
+    installed: null,
     user: userStorage.get()
   },
   getters: {
@@ -18,11 +18,8 @@ export default createStore({
     }
   },
   mutations: {
-    hiddenNavMenu (state) {
-      state.hiddenNavMenu = true
-    },
-    showNavMenu (state) {
-      state.hiddenNavMenu = false
+    setInstalled (state, installed) {
+      state.installed = installed
     },
     setUser (state, user) {
       userStorage.setToken(user.token)

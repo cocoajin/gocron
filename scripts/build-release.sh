@@ -32,15 +32,31 @@ fi
 go build -tags netgo,osusergo -trimpath -ldflags "$LDFLAGS" -o "$STAGE/$NAME/gocron$SUFFIX" ./cmd/gocron
 go build -tags netgo,osusergo -trimpath -ldflags "$LDFLAGS" -o "$STAGE/$NAME/gocron-node$SUFFIX" ./cmd/node
 cp README.md LICENSE VERSION "$STAGE/$NAME/"
+# 保留相对路径，解压后离线阅读 README 也能看到界面截图。
+mkdir -p "$STAGE/$NAME/assets/screenshot" "$STAGE/$NAME/docs/releases"
+cp docs/architecture.md docs/features.md "$STAGE/$NAME/docs/"
+if [[ -f "docs/releases/$VERSION.md" ]]; then
+  cp "docs/releases/$VERSION.md" "$STAGE/$NAME/docs/releases/"
+fi
+cp assets/screenshot/*.png "$STAGE/$NAME/assets/screenshot/"
 python3 - "$STAGE" "$NAME" "$GOOS" <<'PY'
-import pathlib, sys, tarfile, zipfile
+import pathlib, re, sys, tarfile, zipfile
 stage, name, target = sys.argv[1:]
 root = pathlib.Path(stage) / name
+# 二进制包不含源码，将架构文档的源码链接定位到对应标签。
+version = (root / 'VERSION').read_text().strip()
+arch = root / 'docs/architecture.md'
+def source_link(match):
+    target_path = match.group(1)
+    kind = 'tree' if target_path.endswith('/') else 'blob'
+    return f'](https://github.com/cocoajin/gocron/{kind}/{version}/{target_path})'
+arch.write_text(re.sub(r'\]\(\.\./((?:cmd|internal|web)/[^)]+)\)', source_link, arch.read_text()))
 if target == 'windows':
     output = pathlib.Path('dist') / (name + '.zip')
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for item in sorted(root.iterdir()):
-            archive.write(item, arcname=name + '/' + item.name)
+        for item in sorted(root.rglob('*')):
+            if item.is_file():
+                archive.write(item, arcname=item.relative_to(stage).as_posix())
 else:
     output = pathlib.Path('dist') / (name + '.tar.gz')
     with tarfile.open(output, 'w:gz') as archive:

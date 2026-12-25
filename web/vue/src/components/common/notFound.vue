@@ -1,26 +1,10 @@
 <template>
-  <el-dialog
-    title="您访问的页面不存在"
-    v-model="dialogVisible"
-    :close-on-click-modal="false"
-    :show-close="false"
-    :close-on-press-escape="false">
-    <el-button type="primary" @click="jump">确定</el-button>
-  </el-dialog>
+  <main class="missing">
+    <h1>页面不存在</h1>
+    <router-link to="/">返回任务列表</router-link>
+  </main>
 </template>
 
-<script>
-export default {
-  name: 'not-found',
-  data () {
-    return {
-      dialogVisible: true
-    }
-  },
-  methods: {
-    jump () {
-      this.$router.push('/')
-    }
-  }
-}
-</script>
+<style scoped>
+.missing { text-align: center; padding: 18vh 20px; }
+</style>

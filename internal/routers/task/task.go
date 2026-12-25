@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-macaron/binding"
 	"github.com/ouqiang/gocron/internal/models"
@@ -57,6 +58,9 @@ func Index(ctx *macaron.Context) string {
 	}
 	tasks, err := taskModel.List(queryParams)
 	if err != nil {
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
+	}
+	if err := models.LatestRuns(tasks); err != nil {
 		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
 	if len(tasks) > 0 {
@@ -158,8 +162,8 @@ func Store(ctx *macaron.Context, form TaskForm) string {
 	}
 
 	if taskModel.Level == models.TaskLevelParent {
-		if _, err := service.ParseSchedule(form.Spec); err != nil {
-			return json.CommonFailure("crontab表达式解析失败", err)
+		if preview := previewAt(form.Spec, time.Now()); preview.Error != "" {
+			return json.CommonFailure(preview.Error)
 		}
 	} else {
 		taskModel.DependencyTaskId = ""

@@ -1,21 +1,26 @@
-# gocron
+# GoCron 管理页面
 
-> 定时任务管理系统
+使用 Vue 3、Element Plus 和 Vite。需要 Node.js 22.12+。
 
-## Build Setup
+在仓库根目录启动调度器 `./bin/gocron`。另开终端，在本目录运行以下命令。
 
-``` bash
-# install dependencies
-yarn install
-
-# serve with hot reload at localhost:8080
-yarn run dev
-
-# build for production with minification
-yarn run build
-
-# build for production and view the bundle analyzer report
-yarn run build --report
+```bash
+npm ci --ignore-scripts
+npm run dev
 ```
 
-For a detailed explanation on how things work, check out the [guide](http://vuejs-templates.github.io/webpack/) and [docs for vue-loader](http://vuejs.github.io/vue-loader).
+打开 [本地开发页面](http://127.0.0.1:8080/public/)。开发服务器将 `/api` 请求转发至 `127.0.0.1:5920`，操作会使用该调度器的数据。
+
+执行 `node --test` 测试调度规则。Go 环境要求见[构建说明](../../README.md#从源码构建)。
+
+## 重新嵌入管理页面
+
+在仓库根目录运行以下命令，确保调度器提供最新的静态资源。
+
+```bash
+npm --prefix web/vue ci --ignore-scripts
+npm --prefix web/vue run build
+go run github.com/rakyll/statik -src=web/vue/dist -dest=internal -f
+gofmt -w internal/statik/statik.go
+CGO_ENABLED=1 go build -o bin/gocron ./cmd/gocron
+```

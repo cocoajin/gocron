@@ -64,6 +64,7 @@ type Task struct {
 	BaseModel        `json:"-" xorm:"-"`
 	Hosts            []TaskHostDetail `json:"hosts" xorm:"-"`
 	NextRunTime      time.Time        `json:"next_run_time" xorm:"-"`
+	LastRun          *RunSummary      `json:"last_run" xorm:"-"`
 }
 
 var (

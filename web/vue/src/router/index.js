@@ -2,25 +2,24 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 import store from '../store/index'
 import NotFound from '../components/common/notFound.vue'
 
-import TaskList from '../pages/task/list.vue'
-import TaskEdit from '../pages/task/edit.vue'
-import TaskLog from '../pages/taskLog/list.vue'
+const TaskList = () => import('../pages/task/list.vue')
+const TaskEdit = () => import('../pages/task/edit.vue')
+const TaskLog = () => import('../pages/taskLog/list.vue')
 
-import HostList from '../pages/host/list.vue'
-import HostEdit from '../pages/host/edit.vue'
+const HostList = () => import('../pages/host/list.vue')
+const HostEdit = () => import('../pages/host/edit.vue')
 
-import UserList from '../pages/user/list.vue'
-import UserEdit from '../pages/user/edit.vue'
-import UserLogin from '../pages/user/login.vue'
-import UserEditPassword from '../pages/user/editPassword.vue'
-import UserEditMyPassword from '../pages/user/editMyPassword.vue'
+const UserList = () => import('../pages/user/list.vue')
+const UserEdit = () => import('../pages/user/edit.vue')
+const UserLogin = () => import('../pages/user/login.vue')
+const UserEditPassword = () => import('../pages/user/editPassword.vue')
+const UserEditMyPassword = () => import('../pages/user/editMyPassword.vue')
 
-import NotificationEmail from '../pages/system/notification/email.vue'
-import NotificationSlack from '../pages/system/notification/slack.vue'
-import NotificationWebhook from '../pages/system/notification/webhook.vue'
+const NotificationEmail = () => import('../pages/system/notification/email.vue')
+const NotificationSlack = () => import('../pages/system/notification/slack.vue')
+const NotificationWebhook = () => import('../pages/system/notification/webhook.vue')
 
-import Install from '../pages/install/index.vue'
-import LoginLog from '../pages/system/loginLog.vue'
+const LoginLog = () => import('../pages/system/loginLog.vue')
 
 
 const router = createRouter({
@@ -41,7 +40,7 @@ const router = createRouter({
     {
       path: '/install',
       name: 'install',
-      component: Install,
+      component: UserLogin,
       meta: {
         noLogin: true,
         noNeedAdmin: true
@@ -129,7 +128,7 @@ const router = createRouter({
     },
     {
       path: '/system',
-      redirect: '/system/notification/email'
+      redirect: '/system/login-log'
     },
     {
       path: '/system/notification/email',
@@ -154,30 +153,14 @@ const router = createRouter({
   ]
 })
 
-router.beforeEach((to, from, next) => {
-  if (to.meta.noLogin) {
-    next()
-    return
-  }
-  if (store.getters.user.token) {
-    if ((store.getters.user.isAdmin || to.meta.noNeedAdmin)) {
-      next()
-      return
-    }
-    if (!store.getters.user.isAdmin) {
-      next(
-        {
-          path: '/404.html'
-        }
-      )
-      return
-    }
-  }
-
-  next({
-    path: '/user/login',
-    query: {redirect: to.fullPath}
-  })
+router.beforeEach(to => {
+  const { installed } = store.state
+  if (installed === false) return to.name === 'install' || '/install'
+  if (to.name === 'install' && installed) return '/task'
+  if (to.name === 'user-login' && store.getters.login) return '/task'
+  if (to.meta.noLogin) return true
+  if (!store.getters.login) return { path: '/user/login', query: { redirect: to.fullPath } }
+  if (!store.getters.user.isAdmin && !to.meta.noNeedAdmin) return '/task'
 })
 
 export default router

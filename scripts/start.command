@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 RESOURCE_DIR="$(cd "$(dirname "$0")" && pwd)"
-export GOCRON_DATA_DIR="${GOCRON_DATA_DIR:-$HOME/Library/Application Support/gocron-sqlite}"
+export GOCRON_DATA_DIR="${GOCRON_DATA_DIR:-$HOME/Library/Application Support/GoCron-Simple}"
 mkdir -p "$GOCRON_DATA_DIR"
 cd "$GOCRON_DATA_DIR"
 LOCK="$GOCRON_DATA_DIR/launcher.lock"
@@ -49,7 +49,7 @@ done
 /usr/bin/curl -fsS http://127.0.0.1:5920/api/install/status >/dev/null
 echo "GoCron 已启动：http://127.0.0.1:5920"
 echo "数据目录：$GOCRON_DATA_DIR"
-echo '首次使用请创建管理员。Shell 任务的主机填写 127.0.0.1，端口 5921。'
+echo '首次使用请创建管理员。使用 Shell 任务时，点击「连接本机」即可。'
 echo '保持此窗口开启，按 Control+C 安全停止（等待正在执行的任务结束）。'
 if [ "${GOCRON_NO_BROWSER:-0}" != 1 ]; then open 'http://127.0.0.1:5920'; fi
 while kill -0 "$WEB_PID" 2>/dev/null && kill -0 "$NODE_PID" 2>/dev/null; do sleep 1; done

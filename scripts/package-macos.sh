@@ -14,7 +14,7 @@ DEST="dist/gocron-sqlite-darwin-$ARCH"
 APP="$DEST/GoCron.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" bin
 go build -trimpath -o bin/gocron ./cmd/gocron
-go build -trimpath -ldflags '-X main.AppVersion=2.0.0' -o bin/gocron-node ./cmd/node
+go build -trimpath -ldflags '-X main.AppVersion=2.1.0' -o bin/gocron-node ./cmd/node
 cp bin/gocron bin/gocron-node scripts/start.command "$APP/Contents/Resources/"
 cat > "$APP/Contents/MacOS/GoCron" <<'LAUNCH'
 #!/bin/bash
@@ -30,7 +30,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.gocron.sqlite</string>
 <key>CFBundleName</key><string>GoCron</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.0.0</string>
+<key>CFBundleShortVersionString</key><string>2.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 </dict></plist>

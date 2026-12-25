@@ -31,6 +31,7 @@ function checkResponseCode (res) {
   }
   const {code, message} = res.data
   if (code === APP_NOT_INSTALL_CODE || code === AUTH_ERROR_CODE) {
+    if (code === APP_NOT_INSTALL_CODE) store.commit('setInstalled', false)
     store.commit('logout')
     router.replace(code === APP_NOT_INSTALL_CODE ? '/install' : '/user/login')
     return false

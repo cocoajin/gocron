@@ -2,15 +2,15 @@ import httpClient from '../utils/httpClient'
 
 export default {
   list (query, callback) {
-    httpClient.get('/user', query, callback)
+    return httpClient.get('/user', query, callback)
   },
 
   detail (id, callback) {
-    httpClient.get(`/user/${id}`, {}, callback)
+    return httpClient.get(`/user/${id}`, {}, callback)
   },
 
   update (data, callback) {
-    httpClient.post('/user/store', data, callback)
+    return httpClient.post('/user/store', data, callback)
   },
 
   login (username, password, callback) {
@@ -23,17 +23,17 @@ export default {
   },
 
   remove (id, callback) {
-    httpClient.post(`/user/remove/${id}`, {}, callback)
+    return httpClient.post(`/user/remove/${id}`, {}, callback)
   },
 
   editPassword (data, callback) {
-    httpClient.post(`/user/editPassword/${data.id}`, {
+    return httpClient.post(`/user/editPassword/${data.id}`, {
       'new_password': data.new_password,
       'confirm_new_password': data.confirm_new_password
     }, callback)
   },
 
   editMyPassword (data, callback) {
-    httpClient.post(`/user/editMyPassword`, data, callback)
+    return httpClient.post(`/user/editMyPassword`, data, callback)
   }
 }

@@ -68,7 +68,9 @@ func (migration *Migration) InstallInSession(session *xorm.Session, admin *User)
 	if _, err := session.Exec("CREATE UNIQUE INDEX IF NOT EXISTS " + Db.Quote(TablePrefix+"user_email_nonempty") + " ON " + Db.Quote(TablePrefix+"user") + " (email) WHERE email <> ''"); err != nil {
 		return err
 	}
-	return nil
+	_, err := session.Exec("CREATE INDEX IF NOT EXISTS " + Db.Quote(TablePrefix+"task_log_start_status") +
+		" ON " + Db.Quote(TablePrefix+"task_log") + " (start_time, status)")
+	return err
 }
 
 // 迭代升级数据库, 新建表、新增字段等

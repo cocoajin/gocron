@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,6 +20,44 @@ import (
 
 const testConnectionCommand = "echo hello"
 const testConnectionTimeout = 5
+
+func probeRequest() *rpc.TaskRequest {
+	return &rpc.TaskRequest{Command: testConnectionCommand, Timeout: testConnectionTimeout}
+}
+
+// Local 仅探测调度器所在主机的默认节点，不接受外部指定地址或命令。
+func Local(ctx *macaron.Context) string {
+	return connectLocal(ctx.Req.Context(), client.ExecContext)
+}
+
+func connectLocal(ctx context.Context, exec func(context.Context, string, int, *rpc.TaskRequest) (string, error)) string {
+	const name, port = "127.0.0.1", 5921
+	json := utils.JsonResponse{}
+	output, err := exec(ctx, name, port, probeRequest())
+	if err != nil || strings.TrimSpace(output) != "hello" {
+		return json.CommonFailure("无法连接本机节点，请确认调度器所在主机已启动 gocron-node（127.0.0.1:5921）")
+	}
+
+	// 连接检查不占用调度锁，成功后再与手动添加、修改和删除节点互斥。
+	base.ScheduleMu.Lock()
+	defer base.ScheduleMu.Unlock()
+	local := new(models.Host)
+	found, err := models.Db.Where("name = ?", name).Get(local)
+	if err != nil {
+		return json.CommonFailure("读取本机节点失败", err)
+	}
+	if found {
+		if local.Port != port {
+			return json.CommonFailure("127.0.0.1 已配置其他端口，请选择已有节点或在节点管理中修改端口")
+		}
+	} else {
+		local.Name, local.Port, local.Alias = name, port, "Local"
+		if _, err := local.Create(); err != nil {
+			return json.CommonFailure("保存本机节点失败", err)
+		}
+	}
+	return json.Success("连接成功", local)
+}
 
 // Index 主机列表
 func Index(ctx *macaron.Context) string {
@@ -84,7 +123,7 @@ func (f HostForm) Error(ctx *macaron.Context, errs binding.Errors) {
 	}
 	json := utils.JsonResponse{}
 	content := json.CommonFailure("表单验证失败, 请检测输入")
-	ctx.Write([]byte(content))
+	ctx.Resp.Write([]byte(content))
 }
 
 // Store 保存、修改主机信息
@@ -187,10 +226,7 @@ func Ping(ctx *macaron.Context) string {
 		return json.CommonFailure("主机不存在", err)
 	}
 
-	taskReq := &rpc.TaskRequest{}
-	taskReq.Command = testConnectionCommand
-	taskReq.Timeout = testConnectionTimeout
-	output, err := client.Exec(hostModel.Name, hostModel.Port, taskReq)
+	output, err := client.ExecContext(ctx.Req.Context(), hostModel.Name, hostModel.Port, probeRequest())
 	if err != nil {
 		return json.CommonFailure("连接失败-"+err.Error()+" "+output, err)
 	}

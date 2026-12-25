@@ -22,7 +22,7 @@ import (
 )
 
 var (
-	AppVersion           = "2.0.0"
+	AppVersion           = "2.1.0"
 	BuildDate, GitCommit string
 )
 
@@ -36,8 +36,12 @@ func main() {
 	cliApp.Usage = "gocron service"
 	cliApp.Version, _ = goutil.FormatAppVersion(AppVersion, GitCommit, BuildDate)
 	cliApp.Commands = getCommands()
-	cliApp.Flags = append(cliApp.Flags, []cli.Flag{}...)
-	err := cliApp.Run(os.Args)
+	args := os.Args
+	// 直接运行即以默认回环地址启动，显式命令和帮助参数保持原行为。
+	if len(args) == 1 {
+		args = append(args, "web")
+	}
+	err := cliApp.Run(args)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -87,6 +91,9 @@ func runWeb(ctx *cli.Context) {
 	routers.RegisterMiddleware(m)
 	host := parseHost(ctx)
 	port := parsePort(ctx)
+	if host == DefaultHost {
+		log.Printf("GoCron  http://%s:%d/", host, port)
+	}
 	m.Run(host, port)
 }
 

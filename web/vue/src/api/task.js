@@ -3,23 +3,15 @@ import httpClient from '../utils/httpClient'
 export default {
   // 任务列表
   list (query, callback) {
-    httpClient.batchGet([
-      {
-        uri: '/task',
-        params: query
-      },
-      {
-        uri: '/host/all'
-      }
-    ], callback)
+    return httpClient.get('/task', query, callback)
+  },
+
+  overview (callback) {
+    return httpClient.get('/task/overview', {}, callback)
   },
 
   detail (id, callback) {
-    if (!id) {
-      httpClient.get('/host/all', {}, hosts => callback(null, hosts))
-      return
-    }
-    httpClient.batchGet([
+    return httpClient.batchGet([
       {
         uri: `/task/${id}`
       },
@@ -30,11 +22,11 @@ export default {
   },
 
   update (data, callback) {
-    httpClient.post('/task/store', data, callback)
+    return httpClient.post('/task/store', data, callback)
   },
 
   remove (id, callback) {
-    httpClient.post(`/task/remove/${id}`, {}, callback)
+    return httpClient.post(`/task/remove/${id}`, {}, callback)
   },
 
   setStatus (id, status, callback) {
@@ -43,6 +35,6 @@ export default {
   },
 
   run (id, callback) {
-    httpClient.get(`/task/run/${id}`, {}, callback)
+    return httpClient.get(`/task/run/${id}`, {}, callback)
   }
 }

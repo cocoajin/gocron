@@ -13,6 +13,7 @@ import (
 	"github.com/ouqiang/gocron/internal/modules/app"
 	"github.com/ouqiang/gocron/internal/modules/setting"
 	"github.com/ouqiang/gocron/internal/modules/utils"
+	"github.com/ouqiang/gocron/internal/routers/user"
 	"github.com/ouqiang/gocron/internal/service"
 	"xorm.io/xorm"
 )
@@ -20,11 +21,8 @@ import (
 // 系统安装
 
 type InstallForm struct {
-	DbType               string `binding:"In(sqlite,sqlite3)"`
-	AdminUsername        string `binding:"Required;MaxSize(32)"`
-	AdminPassword        string `binding:"Required"`
-	ConfirmAdminPassword string `binding:"Required"`
-	AdminEmail           string `binding:"MaxSize(50)"`
+	AdminUsername string `binding:"Required;MaxSize(32)"`
+	AdminPassword string `binding:"Required"`
 }
 
 func (f InstallForm) Error(ctx *macaron.Context, errs binding.Errors) {
@@ -33,7 +31,7 @@ func (f InstallForm) Error(ctx *macaron.Context, errs binding.Errors) {
 	}
 	json := utils.JsonResponse{}
 	content := json.CommonFailure("表单验证失败, 请检测输入")
-	ctx.Write([]byte(content))
+	ctx.Resp.Write([]byte(content))
 }
 
 var installMu sync.Mutex
@@ -45,9 +43,6 @@ func Store(ctx *macaron.Context, form InstallForm) string {
 	json := utils.JsonResponse{}
 	if app.Installed.Load() || app.IsInstalled() {
 		return json.CommonFailure("系统已安装!")
-	}
-	if form.AdminPassword != form.ConfirmAdminPassword {
-		return json.CommonFailure("两次输入密码不匹配")
 	}
 	form.AdminUsername = strings.TrimSpace(form.AdminUsername)
 	if form.AdminUsername == "" {
@@ -77,13 +72,15 @@ func Store(ctx *macaron.Context, form InstallForm) string {
 	if err != nil {
 		return json.CommonFailure("打开 SQLite 数据库失败", err)
 	}
+	oldDB, oldPrefix := models.Db, models.TablePrefix
 	defer func() {
-		if !app.Installed.Load() {
+		if !committed {
+			models.Db, models.TablePrefix = oldDB, oldPrefix
 			db.Close()
 		}
 	}()
 	models.Db, models.TablePrefix = db, config.Db.Prefix
-	admin := &models.User{Name: form.AdminUsername, Password: form.AdminPassword, Email: strings.TrimSpace(form.AdminEmail), IsAdmin: 1}
+	admin := &models.User{Name: form.AdminUsername, Password: form.AdminPassword, IsAdmin: 1}
 	// 文件写入失败时回滚数据库，修复目录权限后可直接重试。
 	failure := "创建数据库表失败，请检查数据目录"
 	_, err = db.Transaction(func(session *xorm.Session) (any, error) {
@@ -111,27 +108,13 @@ func Store(ctx *macaron.Context, form InstallForm) string {
 	// 调度器就绪后，再允许其他请求读取本次安装的全局配置与数据库连接。
 	app.Installed.Store(true)
 
-	return json.Success("安装成功", nil)
+	return user.StartSession(ctx, admin, "安装成功")
 }
 
-// 配置写入文件
+// 仅保存数据文件位置和随机密钥，SQLite 及高级选项使用读取配置时的默认值。
 func writeConfig() error {
-	dbConfig := []string{
-		"db.engine", "sqlite3",
-		"db.database", "data/gocron.db",
-		"db.max.idle.conns", "1",
-		"db.max.open.conns", "1",
-		"allow_ips", "",
-		"app.name", "定时任务管理系统", // 应用名称
-		"api.key", "",
-		"api.secret", "",
-		"enable_tls", "false",
-		"concurrency.queue", "500",
+	return setting.Create([]string{
+		"db.database", setting.DefaultDatabase,
 		"auth_secret", utils.RandAuthToken(),
-		"ca_file", "",
-		"cert_file", "",
-		"key_file", "",
-	}
-
-	return setting.Create(dbConfig, app.AppConfig)
+	}, app.AppConfig)
 }

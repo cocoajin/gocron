@@ -89,7 +89,7 @@ func openSQLite(s *setting.Setting, create bool) (*xorm.Engine, error) {
 	}
 	path := s.Db.Database
 	if path == "" {
-		path = "data/gocron.db"
+		path = setting.DefaultDatabase
 	}
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(app.AppDir, path)

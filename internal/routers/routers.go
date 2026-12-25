@@ -85,6 +85,8 @@ func Register(m *macaron.Macaron) {
 	// 定时任务
 	m.Group("/task", func() {
 		m.Post("/store", binding.Bind(task.TaskForm{}), task.Store)
+		m.Post("/preview", task.Preview)
+		m.Get("/overview", task.Overview)
 		m.Get("/:id", task.Detail)
 		m.Get("", task.Index)
 		m.Get("/log", tasklog.Index)
@@ -100,6 +102,7 @@ func Register(m *macaron.Macaron) {
 	m.Group("/host", func() {
 		m.Get("/:id", host.Detail)
 		m.Post("/store", binding.Bind(host.HostForm{}), host.Store)
+		m.Post("/local", host.Local)
 		m.Get("", host.Index)
 		m.Get("/all", host.All)
 		m.Get("/ping/:id", host.Ping)
@@ -259,6 +262,7 @@ func urlAuth(ctx *macaron.Context) {
 		"",
 		"/install/status",
 		"/task",
+		"/task/overview",
 		"/task/log",
 		"/host",
 		"/host/all",

@@ -1,178 +1,47 @@
 <template>
-  <el-container>
-    <system-sidebar></system-sidebar>
-    <el-main>
-      <notification-tab></notification-tab>
-      <el-form ref="form" :model="form" :rules="formRules" label-width="150px" style="width: 800px;">
-        <h3>邮件服务器配置</h3>
-        <el-row>
-          <el-col :span="12">
-            <el-form-item label="SMTP服务器" prop="host">
-              <el-input v-model="form.host"></el-input>
-            </el-form-item>
-          </el-col>
-          <el-col :span="10">
-            <el-form-item label="端口" prop="port">
-              <el-input v-model.number="form.port"></el-input>
-            </el-form-item>
-          </el-col>
-        </el-row>
-        <el-row>
-          <el-col :span="12">
-            <el-form-item label="用户名" prop="user">
-              <el-input v-model="form.user"></el-input>
-            </el-form-item>
-          </el-col>
-          <el-col :span="12">
-            <el-form-item label="密码" prop="password">
-              <el-input v-model="form.password" type="password" autocomplete="new-password"
-                        :placeholder="passwordSet ? '留空保留原密码' : ''"></el-input>
-            </el-form-item>
-          </el-col>
-        </el-row>
-        <el-alert
-          title="通知模板支持html"
-          type="info"
-          :closable="false">
-        </el-alert><br>
-        <el-form-item label="模板" prop="template">
-          <el-input
-            type="textarea"
-            :rows="6"
-            placeholder=""
-            v-model="form.template">
-          </el-input>
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" @click="submit()">保存</el-button>
-        </el-form-item>
-        <el-button type="primary" @click="createUser">新增用户</el-button> <br><br>
-        <h3>通知用户</h3>
-        <el-tag
-          v-for="item in receivers"
-          :key="item.email"
-          closable
-          @close="deleteUser(item)">
-          {{item.username}} - {{item.email}}
-        </el-tag>
-      </el-form>
-      <el-dialog
-        title=""
-        v-model="dialogVisible"
-        width="30%">
-        <el-form :model="form">
-          <el-form-item label="用户名" >
-            <el-input v-model.trim="username"></el-input>
-          </el-form-item>
-          <el-form-item label="邮箱地址" >
-            <el-input v-model.trim="email"></el-input>
-          </el-form-item>
-          <el-form-item>
-            <el-button type="primary" @click="saveUser">确 定</el-button>
-          </el-form-item>
-        </el-form>
-      </el-dialog>
-    </el-main>
-  </el-container>
+  <NotificationTab
+    :form="form" :fetch="service.mail" :update="service.updateMail"
+    recipients="mail_users" @loaded="init"
+  >
+    <div class="server">
+      <el-form-item label="SMTP 服务器">
+        <el-input v-model.trim="form.host" maxlength="100" placeholder="smtp.example.com" required />
+      </el-form-item>
+      <el-form-item label="端口">
+        <el-input v-model.number="form.port" type="number" min="1" max="65535" required />
+      </el-form-item>
+    </div>
+    <el-form-item label="发件邮箱">
+      <el-input v-model.trim="form.user" type="email" autocomplete="off" maxlength="64" required />
+    </el-form-item>
+    <el-form-item label="密码或授权码">
+      <el-input
+        v-model="form.password" type="password" autocomplete="new-password" :required="!canReusePassword"
+        :placeholder="canReusePassword ? '留空保留原密码' : '请输入密码或授权码'" show-password
+      />
+    </el-form-item>
+    <p class="hint">修改服务器、端口或邮箱后需重新输入密码。邮件模板支持 HTML。</p>
+  </NotificationTab>
 </template>
 
-<script>
-import systemSidebar from '../sidebar.vue'
-import notificationTab from './tab.vue'
-import notificationService from '../../../api/notification'
-export default {
-  name: 'notification-email',
-  data () {
-    return {
-      passwordSet: false,
-      form: {
-        host: '',
-        port: 465,
-        user: '',
-        password: '',
-        template: ''
-      },
-      formRules: {
-        host: [
-          {required: true, message: '请输入邮件服务器地址', trigger: 'blur'}
-        ],
-        port: [
-          {type: 'integer', min: 1, max: 65535, required: true, message: '端口范围为 1-65535', trigger: 'blur'}
-        ],
-        user: [
-          {required: true, message: '请输入用户email', trigger: 'blur'}
-        ],
-        template: [
-          {required: true, message: '请输入通知模板内容', trigger: 'blur'}
-        ]
-      },
-      receivers: [],
-      username: '',
-      email: '',
-      dialogVisible: false
-    }
-  },
-  components: {notificationTab, systemSidebar},
-  created () {
-    this.init()
-  },
-  methods: {
-    createUser () {
-      this.dialogVisible = true
-    },
-    saveUser () {
-      if (this.username === '' || this.email === '') {
-        this.$message.error('参数不完整')
-        return
-      }
-      notificationService.createMailUser({
-        username: this.username,
-        email: this.email
-      }, () => {
-        this.dialogVisible = false
-        this.init()
-      })
-    },
-    deleteUser (item) {
-      notificationService.removeMailUser(item.id, () => {
-        this.init()
-      })
-    },
-    submit () {
-      this.$refs['form'].validate((valid) => {
-        if (!valid) {
-          return false
-        }
-        this.save()
-      })
-    },
-    save () {
-      notificationService.updateMail(this.form, () => {
-        this.$message.success('更新成功')
-        this.init()
-      })
-    },
-    init () {
-      this.username = ''
-      this.email = ''
-      notificationService.mail((data) => {
-        this.form.host = data.host
-        if (data.port) {
-          this.form.port = data.port
-        }
-        this.form.user = data.user
-        this.form.password = ''
-        this.passwordSet = data.password_set
-        this.form.template = data.template
-        this.receivers = data.mail_users
-      })
-    }
-  }
+<script setup>
+import { ElFormItem, ElInput } from 'element-plus'
+import { computed, reactive, ref } from 'vue'
+import NotificationTab from './tab.vue'
+import service from '../../../api/notification'
+
+const form = reactive({ host: '', port: 465, user: '', password: '', template: '' })
+const saved = ref(null)
+const canReusePassword = computed(() => saved.value?.password_set &&
+  ['host', 'port', 'user'].every(key => form[key] === saved.value[key]))
+
+function init (data) {
+  saved.value = data
+  Object.assign(form, {host: data.host, port: data.port || 465, user: data.user, password: '', template: data.template})
 }
 </script>
 
 <style scoped>
-  .el-tag + .el-tag {
-    margin-left: 10px;
-  }
+.server { display: grid; grid-template-columns: minmax(0, 1fr) 104px; gap: 14px; }
+@media (max-width: 400px) { .server { grid-template-columns: 1fr; gap: 0; } }
 </style>

@@ -248,21 +248,25 @@ func ValidateLogin(ctx *macaron.Context) string {
 	if !userModel.Match(username, password) {
 		return json.CommonFailure("用户名或密码错误")
 	}
-	loginLogModel := new(models.LoginLog)
-	loginLogModel.Username = userModel.Name
-	loginLogModel.Ip = ctx.RemoteAddr()
-	_, err := loginLogModel.Create()
-	if err != nil {
-		logger.Error("记录用户登录日志失败", err)
-	}
+	return StartSession(ctx, userModel, utils.SuccessContent)
+}
 
+// StartSession 仅接受已验证或刚创建的用户，首次安装和普通登录共用会话与登录记录。
+func StartSession(ctx *macaron.Context, userModel *models.User, message string) string {
+	json := utils.JsonResponse{}
 	token, err := generateToken(userModel)
 	if err != nil {
 		logger.Errorf("生成jwt失败: %s", err)
 		return json.Failure(utils.AuthError, "认证失败")
 	}
+	loginLogModel := new(models.LoginLog)
+	loginLogModel.Username = userModel.Name
+	loginLogModel.Ip = ctx.RemoteAddr()
+	if _, err := loginLogModel.Create(); err != nil {
+		logger.Error("记录用户登录日志失败", err)
+	}
 
-	return json.Success(utils.SuccessContent, map[string]interface{}{
+	return json.Success(message, map[string]interface{}{
 		"token":    token,
 		"uid":      userModel.Id,
 		"username": userModel.Name,

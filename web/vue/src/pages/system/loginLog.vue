@@ -1,79 +1,44 @@
 <template>
-  <el-container>
-    <system-sidebar></system-sidebar>
-    <el-main>
-      <el-pagination
-        background
-        layout="prev, pager, next, sizes, total"
-        :total="logTotal"
-        :current-page="searchParams.page"
-        :page-size="searchParams.page_size"
-        @update:current-page="changePage"
-        @update:page-size="changePageSize">
-      </el-pagination>
-      <el-table
-        :data="logs"
-        border
-        ref="table"
-        style="width: 100%">
-        <el-table-column
-          prop="id"
-          label="ID">
-        </el-table-column>
-        <el-table-column
-          prop="username"
-          label="用户名">
-        </el-table-column>
-        <el-table-column
-          prop="ip"
-          label="登录IP">
-        </el-table-column>
-        <el-table-column
-          label="登录时间"
-          width="">
-          <template #default="scope">
-            {{$formatTime(scope.row.created)}}
+  <header class="page-heading">
+    <div>
+      <h1 class="page-title">登录日志</h1>
+      <p class="page-subtitle">查看账号登录时间与来源 IP，最近的记录排在最前。</p>
+    </div>
+    <el-button :loading="loading" @click="refresh"><RefreshCw :size="16" />刷新</el-button>
+  </header>
+  <section class="panel">
+    <el-table v-loading="loading" :data="rows" row-key="id">
+      <el-table-column v-if="!compact" label="ID" width="100">
+        <template #default="{ row }"><span class="muted">#{{ row.id }}</span></template>
+      </el-table-column>
+      <el-table-column label="用户名" min-width="120">
+        <template #default="{ row }">
+          <strong>{{ row.username }}</strong>
+          <template v-if="compact">
+            <small class="muted"> #{{ row.id }}</small>
+            <div class="muted">{{ row.ip }}</div>
           </template>
-        </el-table-column>
-      </el-table>
-    </el-main>
-  </el-container>
+        </template>
+      </el-table-column>
+      <el-table-column v-if="!compact" label="登录 IP" min-width="160">
+        <template #default="{ row }"><code>{{ row.ip }}</code></template>
+      </el-table-column>
+      <el-table-column label="登录时间" :min-width="compact ? 136 : 182">
+        <template #default="{ row }">{{ $formatTime(row.created) }}</template>
+      </el-table-column>
+      <template #empty><span v-if="!loading">暂无登录记录</span></template>
+    </el-table>
+    <ListPager :page="page" :size="pageSize" :total="total" @change="load" />
+  </section>
 </template>
 
-<script>
-import systemSidebar from './sidebar.vue'
+<script setup>
+import { ElButton, ElTable, ElTableColumn } from 'element-plus'
+import { RefreshCw } from '@lucide/vue'
 import systemService from '../../api/system'
-export default {
-  name: 'login-log',
-  data () {
-    return {
-      logs: [],
-      logTotal: 0,
-      searchParams: {
-        page_size: 20,
-        page: 1
-      }
-    }
-  },
-  created () {
-    this.search()
-  },
-  components: {systemSidebar},
-  methods: {
-    changePage (page) {
-      this.searchParams.page = page
-      this.search()
-    },
-    changePageSize (pageSize) {
-      this.searchParams.page_size = pageSize
-      this.changePage(1)
-    },
-    search () {
-      systemService.loginLogList(this.searchParams, (data) => {
-        this.logs = data.data
-        this.logTotal = data.total
-      })
-    }
-  }
-}
+import ListPager from '../../components/common/ListPager.vue'
+import { useCompactTable, usePagedList } from '../../composables/usePagedList'
+
+const compact = useCompactTable()
+const { rows, loading, total, page, pageSize, load, refresh } = usePagedList(systemService.loginLogList)
 </script>

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """使用临时 SQLite 数据和本地回环端口测试调度器与执行节点。"""
+from datetime import datetime
 import json
 import os
 import pathlib
@@ -75,9 +76,25 @@ with tempfile.TemporaryDirectory(prefix='gocron-smoke-') as directory:
     def login(name, password, expected=0):
         return api('/user/login', dict(username=name, password=password), expected=expected, auth='')
 
+    def check_overview(total, enabled, logs=(), *, auth=None):
+        summary = api('/task/overview', auth=auth)
+        assert summary['total'] == total and summary['enabled'] == enabled
+        assert summary['paused'] == total - enabled
+        # 用服务端日期核对计数，允许用例跨越午夜。
+        now = datetime.fromisoformat(summary['now'].replace('Z', '+00:00'))
+        today = [log for log in logs if datetime.fromisoformat(
+            log['start_time'].replace('Z', '+00:00')).astimezone(now.tzinfo).date() == now.date()]
+        assert summary['today'] == len(today)
+        assert summary['failures'] == sum(log['status'] == 0 for log in today)
+
+    def check_last_runs(logs):
+        for task in api('/task')['data']:
+            latest = next(log for log in logs if log['task_id'] == task['id'])
+            assert task['last_run'] == dict(time=latest['start_time'], status=latest['status'])
+
     def start_web():
         process = subprocess.Popen(
-            [str(ROOT / 'bin/gocron'), 'web', '-p', str(webport)],
+            [str(ROOT / 'bin/gocron'), 'web', '--host', '127.0.0.1', '-p', str(webport)],
             cwd=directory, env=env, stdout=output, stderr=output)
 
         def ready():
@@ -123,9 +140,9 @@ with tempfile.TemporaryDirectory(prefix='gocron-smoke-') as directory:
                     assert response.read(1), asset
 
             assert api('/install/status') is False
-            admin = dict(db_type='sqlite3', admin_username='tester', admin_password='x',
-                         confirm_admin_password='x')
+            admin = dict(admin_username='tester', admin_password='x')
             api('/install/store', dict(admin, admin_username='   '), expected=1)
+            api('/install/store', dict(admin, admin_password=''), expected=1)
             # 安装标记丢失时也不应覆盖已有的配置和认证密钥。
             config_path = data_dir / 'conf/app.ini'
             config_path.write_text('existing-config')
@@ -139,13 +156,25 @@ with tempfile.TemporaryDirectory(prefix='gocron-smoke-') as directory:
             assert not config_path.exists() and not (data_dir / 'conf/install.lock').exists()
             assert api('/install/status') is False
             version_path.rmdir()
-            api('/install/store', admin)
+            session = api('/install/store', admin)
+            assert session['username'] == 'tester' and session['is_admin'] == 1 and session['uid'] > 0
+            assert session['token'] and api('/install/status') is True
             api('/task', expected=401)
-            session = login('tester', 'x')
+            api('/task/overview', expected=401)
+            # 首次安装返回的会话即可访问任务，无需重复登录。
             token = session['token']
+            check_overview(0, 0)
+            api('/install/store', admin, expected=1)
             for action in ('disable', 'remove'):
                 api(f"/user/{action}/{session['uid']}", {}, expected=1)
 
+            preview = api('/task/preview', dict(spec='@every 5m'))
+            times = [datetime.fromisoformat(t.replace('Z', '+00:00')) for t in preview['times']]
+            assert not preview['error'] and preview['timezone'] and len(times) == 3
+            assert all((b - a).total_seconds() == 300 for a, b in zip(times, times[1:]))
+            for invalid in ('*/0 * * * * *', '0 0 0 31 2 *'):
+                preview = api('/task/preview', dict(spec=invalid))
+                assert preview['error'] and not preview['times']
             api('/host/store', dict(name='127.0.0.1', alias='Local smoke node', port=nodeport))
             hid = api('/host')['data'][0]['id']
             api(f'/host/ping/{hid}')
@@ -156,11 +185,12 @@ with tempfile.TemporaryDirectory(prefix='gocron-smoke-') as directory:
             for invalid in ('', 'bad', '0', '-1', str(hid + 65536), f'{hid},{hid}'):
                 api('/task/store', dict(shell, host_id=invalid), expected=1)
             api('/task/store', dict(shell, spec='*/0 * * * * *'), expected=1)
+            api('/task/store', dict(shell, spec='0 0 0 31 2 *'), expected=1)
             assert api('/task')['total'] == 0
             api('/task/store', shell)
             api('/task/store', dict(common, name='HTTP smoke', protocol=1, command=base + '/api/install/status'))
             tasks = api('/task')['data']
-            assert len(tasks) == 2
+            assert len(tasks) == 2 and all(task['last_run'] is None for task in tasks)
             sid = next(task['id'] for task in tasks if task['protocol'] == 2)
             api(f'/host/remove/{hid}', {}, expected=1)
             missing = max(task['id'] for task in tasks) + 1
@@ -176,6 +206,7 @@ with tempfile.TemporaryDirectory(prefix='gocron-smoke-') as directory:
             api(f"/user/enable/{reader['id']}", {})
             old = login('reader', 'r')['token']
             assert api('/task', auth=old)['total'] == 2
+            check_overview(2, 2, auth=old)
             api(f'/task/disable/{sid}', {}, auth=old, expected=403)
             api(f'/task/run/{sid}', auth=old, expected=403)
             password = ' ' + '长密码' * 50 + ' '
@@ -199,6 +230,8 @@ with tempfile.TemporaryDirectory(prefix='gocron-smoke-') as directory:
             logs = wait_for(complete, 'HTTP or shell execution failed')
             assert any('sqlite-shell-ok' in log['result'] for log in logs)
             assert any(log['protocol'] == 1 and json.loads(log['result'])['data'] is True for log in logs)
+            check_overview(2, 2, logs)
+            check_last_runs(logs)
 
             # 等到节点实际启动命令再发停止请求，核对日志状态和进程退出。
             api('/task/store', dict(shell, id=sid, command='echo $$ > started.pid; exec sleep 8', timeout=12))
@@ -209,12 +242,27 @@ with tempfile.TemporaryDirectory(prefix='gocron-smoke-') as directory:
             assert not exited(pid)
             log = api(f'/task/log?task_id={sid}')['data'][0]
             assert log['status'] == 1
+            check_last_runs(api('/task/log')['data'])
             api('/task/log/stop', dict(task_id=missing, id=log['id']), expected=1)
             api('/task/log/stop', dict(task_id=sid, id=log['id']))
             wait_for(lambda: exited(pid), 'shell still running after stop', timeout=3)
             wait_for(lambda: api(f'/task/log?task_id={sid}')['data'][0]['status'] == 3,
                      'cancelled shell missing from logs')
             api('/task/log/stop', dict(task_id=sid, id=log['id']), expected=1)
+            logs = api('/task/log')['data']
+            assert len(logs) == 3 and logs[0]['id'] == log['id'] and logs[0]['status'] == 3
+            check_overview(2, 2, logs)
+            check_last_runs(logs)
+
+            # 运行失败的任务，核对今日失败次数以及列表的最近一次执行结果。
+            api('/task/store', dict(shell, id=sid, command='exit 7'))
+            api(f'/task/run/{sid}')
+            wait_for(lambda: api(f'/task/log?task_id={sid}')['data'][0]['status'] == 0,
+                     'failed shell missing from logs')
+            logs = api('/task/log')['data']
+            assert len(logs) == 4
+            check_overview(2, 2, logs)
+            check_last_runs(logs)
 
             # 不连接外部 SMTP 服务，只验证配置和重启后的密码保留情况。
             mail = dict(host='smtp.example.test', port=465, user='test@example.com', template='mail')
@@ -233,10 +281,15 @@ with tempfile.TemporaryDirectory(prefix='gocron-smoke-') as directory:
             stop(web)
             web = start_web()
             assert api('/install/status') is True
+            check_overview(2, 0, logs)
+            login('tester', 'wrong', expected=1)
+            signed_in = login('tester', 'x')
+            assert signed_in['uid'] == session['uid'] and signed_in['is_admin'] == 1
+            token = signed_in['token']
             saved = api('/task')['data']
             assert len(saved) == 2 and all(task['status'] == 0 for task in saved)
-            logs = api('/task/log')['data']
-            assert len(logs) == 3 and logs[0]['id'] == log['id'] and logs[0]['status'] == 3
+            assert api('/task/log')['data'] == logs
+            check_last_runs(logs)
             assert api('/system/webhook')['template'] == 'test-template'
             # 由调度器按时间触发一次 HTTP 任务，再停用并确认其不再排程。
             timed = dict(common, name='Scheduled smoke', protocol=1, spec='@every 1s',
@@ -267,5 +320,6 @@ with tempfile.TemporaryDirectory(prefix='gocron-smoke-') as directory:
                 stop(node)
             output.seek(0)
             assert 'DATA RACE' not in output.read(), 'Go race detector reported a data race'
-    print('PASS: embedded UI, SQLite install, login and permissions, task validation, HTTP and shell '
+    print('PASS: embedded UI, two-field SQLite install, auto-login and permissions, schedule preview, '
+          'task overview and latest runs, task validation, HTTP and shell '
           'execution, scheduled trigger, shell cancellation, logs, settings, restart persistence, SQLite integrity and WAL')
