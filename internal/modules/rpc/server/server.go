@@ -13,8 +13,10 @@ import (
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/context"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 )
 
 type Server struct{}
@@ -30,22 +32,23 @@ var keepAliveParams = keepalive.ServerParameters{
 	Timeout:           3 * time.Second,
 }
 
-func (s Server) Run(ctx context.Context, req *pb.TaskRequest) (*pb.TaskResponse, error) {
+func (s Server) Run(ctx context.Context, req *pb.TaskRequest) (resp *pb.TaskResponse, err error) {
 	defer func() {
-		if err := recover(); err != nil {
-			log.Error(err)
+		if e := recover(); e != nil {
+			log.Error(e)
+			err = status.Error(codes.Internal, "节点任务执行异常")
 		}
 	}()
-	log.Infof("execute cmd start: [id: %d cmd: %s]", req.Id, req.Command)
+	log.Infof("execute cmd start: [id: %d]", req.Id)
 	output, err := utils.ExecShell(ctx, req.Command)
-	resp := new(pb.TaskResponse)
+	resp = new(pb.TaskResponse)
 	resp.Output = output
 	if err != nil {
 		resp.Error = err.Error()
 	} else {
 		resp.Error = ""
 	}
-	log.Infof("execute cmd end: [id: %d cmd: %s err: %s]", req.Id, req.Command, resp.Error)
+	log.Infof("execute cmd end: [id: %d err: %s]", req.Id, resp.Error)
 
 	return resp, nil
 }

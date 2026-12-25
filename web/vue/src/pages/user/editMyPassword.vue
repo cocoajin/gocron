@@ -55,7 +55,8 @@ export default {
     },
     save () {
       userService.editMyPassword(this.form, () => {
-        this.$router.back()
+        this.$message.success('密码已修改，请重新登录')
+        this.$logout()
       })
     },
     cancel () {

@@ -18,7 +18,7 @@ func TestMd5(t *testing.T) {
 
 func TestRandNumber(t *testing.T) {
 	num := RandNumber(10000)
-	if num <= 0 && num >= 10000 {
+	if num < 0 || num >= 10000 {
 		t.Fatalf("随机数不在有效范围内-%d", num)
 	}
 }

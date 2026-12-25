@@ -4,30 +4,30 @@
       <el-form ref="form" :model="form" :rules="formRules" label-width="100px" style="width: 700px;">
         <h3>数据库配置</h3>
         <el-form-item label="数据库">
-          <el-input value="SQLite · data/gocron.db（自动创建，无需安装数据库）" :disabled="true"></el-input>
+          <el-input model-value="SQLite · data/gocron.db（自动创建，无需安装数据库）" disabled></el-input>
         </el-form-item>
         <h3>管理员账号配置</h3>
         <el-row>
           <el-col :span="12">
             <el-form-item label="账号" prop="admin_username">
-              <el-input v-model="form.admin_username"></el-input>
+              <el-input v-model.trim="form.admin_username" autocomplete="username"></el-input>
             </el-form-item>
           </el-col>
           <el-col :span="12">
             <el-form-item label="邮箱（选填）" prop="admin_email">
-              <el-input v-model="form.admin_email"></el-input>
+              <el-input v-model.trim="form.admin_email"></el-input>
             </el-form-item>
           </el-col>
         </el-row>
         <el-row>
           <el-col :span="12">
             <el-form-item label="密码" prop="admin_password">
-              <el-input v-model="form.admin_password" type="password"></el-input>
+              <el-input v-model="form.admin_password" type="password" autocomplete="new-password"></el-input>
             </el-form-item>
           </el-col>
           <el-col :span="12">
             <el-form-item label="确认密码" prop="confirm_admin_password">
-              <el-input v-model="form.confirm_admin_password" type="password"></el-input>
+              <el-input v-model="form.confirm_admin_password" type="password" autocomplete="new-password"></el-input>
             </el-form-item>
           </el-col>
         </el-row>
@@ -79,7 +79,7 @@ export default {
     },
     save () {
       installService.store(this.form, () => {
-        this.$router.push('/')
+        this.$router.replace('/user/login')
       })
     }
   }

@@ -96,8 +96,8 @@ func Read(filename string) (*Setting, error) {
 	return &s, nil
 }
 
-// 写入配置
-func Write(config []string, filename string) error {
+// 仅在首次安装时创建配置，避免覆盖已有的密钥或路径。
+func Create(config []string, filename string) error {
 	if len(config) == 0 {
 		return errors.New("参数不能为空")
 	}
@@ -118,9 +118,16 @@ func Write(config []string, filename string) error {
 		}
 		i += 2
 	}
-	err = file.SaveTo(filename)
-	if err == nil {
-		err = os.Chmod(filename, 0600)
+	out, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteTo(out)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(filename)
 	}
 
 	return err

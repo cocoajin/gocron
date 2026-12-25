@@ -10,13 +10,13 @@
             <el-input v-model.trim="searchParams.name"></el-input>
           </el-form-item>
           <el-form-item>
-            <el-button type="primary" @click="search()">搜索</el-button>
+            <el-button type="primary" @click="changePage(1)">搜索</el-button>
           </el-form-item>
         </el-row>
       </el-form>
       <el-row type="flex" justify="end">
         <el-col :span="2">
-          <el-button type="primary" v-if="this.$store.getters.user.isAdmin"  @click="toEdit(null)">新增</el-button>
+          <el-button type="primary" v-if="isAdmin"  @click="toEdit(null)">新增</el-button>
         </el-col>
         <el-col :span="2">
           <el-button type="info" @click="refresh">刷新</el-button>
@@ -26,11 +26,10 @@
         background
         layout="prev, pager, next, sizes, total"
         :total="hostTotal"
-        :page-size="20"
-        @size-change="changePageSize"
-        @current-change="changePage"
-        @prev-click="changePage"
-        @next-click="changePage">
+        :current-page="searchParams.page"
+        :page-size="searchParams.page_size"
+        @update:current-page="changePage"
+        @update:page-size="changePageSize">
       </el-pagination>
       <el-table
         :data="hosts"
@@ -62,7 +61,7 @@
           prop="remark"
           label="备注">
         </el-table-column>
-        <el-table-column label="操作" width="300" v-if="this.isAdmin">
+        <el-table-column label="操作" width="300" v-if="isAdmin">
           <template #default="scope">
             <el-row>
               <el-button type="primary" @click="toEdit(scope.row)">编辑</el-button>
@@ -105,7 +104,7 @@ export default {
     },
     changePageSize (pageSize) {
       this.searchParams.page_size = pageSize
-      this.search()
+      this.changePage(1)
     },
     search (callback = null) {
       hostService.list(this.searchParams, (data) => {

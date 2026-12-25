@@ -6,11 +6,10 @@
         background
         layout="prev, pager, next, sizes, total"
         :total="logTotal"
-        :page-size="20"
-        @size-change="changePageSize"
-        @current-change="changePage"
-        @prev-click="changePage"
-        @next-click="changePage">
+        :current-page="searchParams.page"
+        :page-size="searchParams.page_size"
+        @update:current-page="changePage"
+        @update:page-size="changePageSize">
       </el-pagination>
       <el-table
         :data="logs"
@@ -67,7 +66,7 @@ export default {
     },
     changePageSize (pageSize) {
       this.searchParams.page_size = pageSize
-      this.search()
+      this.changePage(1)
     },
     search () {
       systemService.loginLogList(this.searchParams, (data) => {

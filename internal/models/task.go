@@ -1,6 +1,7 @@
 package models
 
 import (
+	"database/sql"
 	"errors"
 	"strings"
 	"time"
@@ -65,46 +66,102 @@ type Task struct {
 	NextRunTime      time.Time        `json:"next_run_time" xorm:"-"`
 }
 
-func taskHostTableName() []string {
-	return []string{TablePrefix + "task_host", "th"}
-}
+var (
+	ErrTaskNameExists = errors.New("任务名称已存在")
+	ErrInvalidHosts   = errors.New("主机不存在或重复")
+)
 
-// 新增
-func (task *Task) Create() (insertId int, err error) {
-	_, err = Db.Insert(task)
-	if err == nil {
-		insertId = task.Id
+// 保存任务及节点映射，事务成功后才将调度所需的完整数据返回给调用方。
+func (task *Task) SaveWithHosts(hostIDs []int) error {
+	session := Db.NewSession()
+	defer session.Close()
+	if err := session.Begin(); err != nil {
+		return err
+	}
+	defer session.Rollback()
+
+	saved := *task
+	if saved.Protocol == TaskRPC {
+		if len(hostIDs) == 0 {
+			return ErrInvalidHosts
+		}
+		count, err := session.In("id", hostIDs).Count(new(Host))
+		if err != nil {
+			return err
+		}
+		if count != int64(len(hostIDs)) {
+			return ErrInvalidHosts
+		}
+	} else {
+		hostIDs = nil
 	}
 
-	return
+	exists, err := session.Where("name = ? AND status = ? AND id != ?", saved.Name, Enabled, saved.Id).Exist(new(Task))
+	if err != nil {
+		return err
+	}
+	if exists {
+		return ErrTaskNameExists
+	}
+	if saved.Id == 0 {
+		saved.Status = Enabled
+		if _, err := session.Insert(&saved); err != nil {
+			return err
+		}
+	} else {
+		// 编辑时保留原有启停状态，不能把主任务改成子任务或反向转换。
+		var current Task
+		found, err := session.ID(saved.Id).Cols("level", "status").Get(&current)
+		if err != nil {
+			return err
+		}
+		if !found || current.Level != saved.Level {
+			return sql.ErrNoRows
+		}
+		saved.Status = current.Status
+		_, err = session.ID(saved.Id).Cols("name", "spec", "protocol", "command", "timeout", "multi",
+			"retry_times", "retry_interval", "remark", "notify_status", "notify_type", "notify_receiver_id",
+			"dependency_task_id", "dependency_status", "tag", "http_method", "notify_keyword").Update(&saved)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err := replaceTaskHosts(session, saved.Id, hostIDs); err != nil {
+		return err
+	}
+	saved.Hosts, err = taskHosts(session, []int{saved.Id})
+	if err != nil {
+		return err
+	}
+	if err := session.Commit(); err != nil {
+		return err
+	}
+	*task = saved
+	return nil
 }
 
-func (task *Task) UpdateBean(id int) (int64, error) {
-	return Db.ID(id).
-		Cols(`name,spec,protocol,command,timeout,multi,
-			retry_times,retry_interval,remark,notify_status,
-			notify_type,notify_receiver_id, dependency_task_id, dependency_status, tag,http_method, notify_keyword`).
-		Update(task)
+func (task *Task) SetStatus(id int, status Status) error {
+	n, err := Db.ID(id).Cols("status").Update(&Task{Status: status})
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
+	}
+	return err
 }
 
-// 更新
-func (task *Task) Update(id int, data CommonMap) (int64, error) {
-	return Db.Table(task).ID(id).Update(data)
-}
-
-// 删除
-func (task *Task) Delete(id int) (int64, error) {
-	return Db.ID(id).Delete(task)
-}
-
-// 禁用
-func (task *Task) Disable(id int) (int64, error) {
-	return task.Update(id, CommonMap{"status": Disabled})
-}
-
-// 激活
-func (task *Task) Enable(id int) (int64, error) {
-	return task.Update(id, CommonMap{"status": Enabled})
+// 软删除任务时一并释放节点引用。
+func (task *Task) Delete(id int) error {
+	_, err := Db.Transaction(func(session *xorm.Session) (any, error) {
+		n, err := session.ID(id).Delete(new(Task))
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, sql.ErrNoRows
+		}
+		return nil, replaceTaskHosts(session, id, nil)
+	})
+	return err
 }
 
 // 获取所有激活任务
@@ -112,7 +169,7 @@ func (task *Task) ActiveList(page, pageSize int) ([]Task, error) {
 	params := CommonMap{"Page": page, "PageSize": pageSize}
 	task.parsePageAndPageSize(params)
 	list := make([]Task, 0)
-	err := Db.Where("status = ? AND level = ?", Enabled, TaskLevelParent).Limit(task.PageSize, task.pageLimitOffset()).
+	err := Db.Where("status = ? AND level = ?", Enabled, TaskLevelParent).Asc("id").Limit(task.PageSize, task.pageLimitOffset()).
 		Find(&list)
 
 	if err != nil {
@@ -122,125 +179,96 @@ func (task *Task) ActiveList(page, pageSize int) ([]Task, error) {
 	return task.setHostsForTasks(list)
 }
 
-// 获取某个主机下的所有激活任务
-func (task *Task) ActiveListByHostId(hostId int16) ([]Task, error) {
-	taskHostModel := new(TaskHost)
-	taskIds, err := taskHostModel.GetTaskIdsByHostId(hostId)
+// 使用子查询过滤节点，避免多节点任务在分页或计数时产生重复行。
+func taskHostFilter() string {
+	return "id IN (SELECT task_id FROM " + Db.Quote(TablePrefix+"task_host") + " WHERE host_id = ?)"
+}
+
+func (task *Task) ActiveListByHostId(hostId int) ([]Task, error) {
+	list := make([]Task, 0)
+	err := Db.Where("status = ? AND level = ?", Enabled, TaskLevelParent).
+		And(taskHostFilter(), hostId).Find(&list)
 	if err != nil {
 		return nil, err
 	}
-	if len(taskIds) == 0 {
-		return nil, nil
-	}
-	list := make([]Task, 0)
-	err = Db.Where("status = ?  AND level = ?", Enabled, TaskLevelParent).
-		In("id", taskIds...).
-		Find(&list)
-	if err != nil {
-		return list, err
-	}
-
 	return task.setHostsForTasks(list)
 }
 
 func (task *Task) setHostsForTasks(tasks []Task) ([]Task, error) {
-	taskHostModel := new(TaskHost)
-	var err error
-	for i, value := range tasks {
-		taskHostDetails, err := taskHostModel.GetHostIdsByTaskId(value.Id)
+	ids := make([]int, 0, len(tasks))
+	index := make(map[int]int)
+	for i := range tasks {
+		tasks[i].Hosts = []TaskHostDetail{}
+		if tasks[i].Protocol == TaskRPC {
+			ids = append(ids, tasks[i].Id)
+			index[tasks[i].Id] = i
+		}
+	}
+	session := Db.NewSession()
+	defer session.Close()
+	// 主机变更时可能需要同时刷新多页任务，分批查询以限制 SQL 参数数量。
+	for len(ids) > 0 {
+		n := min(len(ids), MaxPageSize)
+		hosts, err := taskHosts(session, ids[:n])
 		if err != nil {
 			return nil, err
 		}
-		tasks[i].Hosts = taskHostDetails
+		for _, host := range hosts {
+			i := index[host.TaskId]
+			tasks[i].Hosts = append(tasks[i].Hosts, host)
+		}
+		ids = ids[n:]
 	}
-
-	return tasks, err
-}
-
-// 判断任务名称是否存在
-func (task *Task) NameExist(name string, id int) (bool, error) {
-	if id > 0 {
-		count, err := Db.Where("name = ? AND status = ? AND id != ?", name, Enabled, id).Count(task)
-		return count > 0, err
-	}
-	count, err := Db.Where("name = ? AND status = ?", name, Enabled).Count(task)
-
-	return count > 0, err
-}
-
-func (task *Task) GetStatus(id int) (Status, error) {
-	exist, err := Db.ID(id).Get(task)
-	if err != nil {
-		return 0, err
-	}
-	if !exist {
-		return 0, errors.New("not exist")
-	}
-
-	return task.Status, nil
+	return tasks, nil
 }
 
 func (task *Task) Detail(id int) (Task, error) {
-	t := Task{}
-	_, err := Db.Where("id=?", id).Get(&t)
-
+	var t Task
+	session := Db.NewSession()
+	defer session.Close()
+	found, err := session.ID(id).Get(&t)
 	if err != nil {
 		return t, err
 	}
-
-	taskHostModel := new(TaskHost)
-	t.Hosts, err = taskHostModel.GetHostIdsByTaskId(id)
-
+	if !found {
+		return t, sql.ErrNoRows
+	}
+	t.Hosts, err = taskHosts(session, []int{id})
 	return t, err
 }
 
 func (task *Task) List(params CommonMap) ([]Task, error) {
 	task.parsePageAndPageSize(params)
 	list := make([]Task, 0)
-	session := Db.Alias("t").Join("LEFT", taskHostTableName(), "t.id = th.task_id")
+	session := Db.NewSession()
+	defer session.Close()
 	task.parseWhere(session, params)
-	err := session.GroupBy("t.id").Desc("t.id").Cols("t.*").Limit(task.PageSize, task.pageLimitOffset()).Find(&list)
-
+	err := session.Desc("id").Limit(task.PageSize, task.pageLimitOffset()).Find(&list)
 	if err != nil {
 		return nil, err
 	}
-
 	return task.setHostsForTasks(list)
 }
 
-// 获取依赖任务列表
+// 只触发仍启用的子任务。
 func (task *Task) GetDependencyTaskList(ids string) ([]Task, error) {
 	list := make([]Task, 0)
 	if ids == "" {
 		return list, nil
 	}
-	idList := strings.Split(ids, ",")
-	taskIds := make([]interface{}, len(idList))
-	for i, v := range idList {
-		taskIds[i] = v
-	}
-	fields := "t.*"
-	err := Db.Alias("t").
-		Where("t.level = ?", TaskLevelChild).
-		In("t.id", taskIds).
-		Cols(fields).
-		Find(&list)
-
+	err := Db.Where("level = ? AND status = ?", TaskLevelChild, Enabled).
+		In("id", strings.Split(ids, ",")).Find(&list)
 	if err != nil {
-		return list, err
+		return nil, err
 	}
-
 	return task.setHostsForTasks(list)
 }
 
 func (task *Task) Total(params CommonMap) (int64, error) {
-	session := Db.Alias("t").Join("LEFT", taskHostTableName(), "t.id = th.task_id")
+	session := Db.NewSession()
+	defer session.Close()
 	task.parseWhere(session, params)
-	list := make([]Task, 0)
-
-	err := session.GroupBy("t.id").Find(&list)
-
-	return int64(len(list)), err
+	return session.Count(new(Task))
 }
 
 // 解析where
@@ -250,15 +278,15 @@ func (task *Task) parseWhere(session *xorm.Session, params CommonMap) {
 	}
 	id, ok := params["Id"]
 	if ok && id.(int) > 0 {
-		session.And("t.id = ?", id)
+		session.And("id = ?", id)
 	}
 	hostId, ok := params["HostId"]
 	if ok && hostId.(int) > 0 {
-		session.And("th.host_id = ?", hostId)
+		session.And(taskHostFilter(), hostId)
 	}
 	name, ok := params["Name"]
 	if ok && name.(string) != "" {
-		session.And("t.name LIKE ?", "%"+name.(string)+"%")
+		session.And("name LIKE ?", "%"+name.(string)+"%")
 	}
 	protocol, ok := params["Protocol"]
 	if ok && protocol.(int) > 0 {

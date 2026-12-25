@@ -56,6 +56,11 @@ export default {
     },
     save () {
       userService.editPassword(this.form, () => {
+        if (this.$store.getters.isCurrentUser(this.form.id)) {
+          this.$message.success('密码已修改，请重新登录')
+          this.$logout()
+          return
+        }
         this.$router.push('/user')
       })
     },

@@ -49,13 +49,13 @@
           </el-select>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" @click="search()">搜索</el-button>
+          <el-button type="primary" @click="changePage(1)">搜索</el-button>
         </el-form-item>
       </el-row>
     </el-form>
     <el-row type="flex" justify="end">
       <el-col :span="2">
-        <el-button type="primary" @click="toEdit(null)" v-if="this.$store.getters.user.isAdmin">新增</el-button>
+        <el-button type="primary" @click="toEdit(null)" v-if="isAdmin">新增</el-button>
       </el-col>
       <el-col :span="2">
         <el-button type="info" @click="refresh">刷新</el-button>
@@ -65,11 +65,10 @@
       background
       layout="prev, pager, next, sizes, total"
       :total="taskTotal"
-      :page-size="20"
-      @size-change="changePageSize"
-      @current-change="changePage"
-      @prev-click="changePage"
-      @next-click="changePage">
+      :current-page="searchParams.page"
+      :page-size="searchParams.page_size"
+      @update:current-page="changePage"
+      @update:page-size="changePageSize">
     </el-pagination>
     <el-table
       :data="tasks"
@@ -139,34 +138,21 @@
         :formatter="formatProtocol"
         label="执行方式">
       </el-table-column>
-      <el-table-column
-        label="状态" v-if="this.isAdmin">
-          <template #default="scope">
-            <el-switch
-              v-if="scope.row.level === 1"
-              v-model="scope.row.status"
-              :active-value="1"
-              :inactive-vlaue="0"
-              active-color="#13ce66"
-              @change="changeStatus(scope.row)"
-              inactive-color="#ff4949">
-            </el-switch>
-          </template>
-      </el-table-column>
-      <el-table-column label="状态" v-else>
+      <el-table-column label="状态">
         <template #default="scope">
           <el-switch
             v-if="scope.row.level === 1"
-            v-model="scope.row.status"
+            :model-value="scope.row.status"
             :active-value="1"
-            :inactive-vlaue="0"
-            active-color="#13ce66"
-            :disabled="true"
-            inactive-color="#ff4949">
+            :inactive-value="0"
+            :disabled="!isAdmin"
+            :loading="scope.row.updating"
+            style="--el-switch-on-color: #13ce66; --el-switch-off-color: #ff4949"
+            @change="changeStatus(scope.row, $event)">
           </el-switch>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="220" v-if="this.isAdmin">
+      <el-table-column label="操作" width="220" v-if="isAdmin">
         <template #default="scope">
           <el-row>
             <el-button type="primary" @click="toEdit(scope.row)">编辑</el-button>
@@ -231,8 +217,8 @@ export default {
   components: {taskSidebar},
   created () {
     const hostId = this.$route.query.host_id
-    if (hostId) {
-      this.searchParams.host_id = hostId
+    if (Number(hostId) > 0) {
+      this.searchParams.host_id = Number(hostId)
     }
 
     this.search()
@@ -261,13 +247,15 @@ export default {
         return '否'
       }
       return '是'
-    }
-  ,
-    changeStatus (item) {
-      if (item.status) {
-        taskService.enable(item.id)
-      } else {
-        taskService.disable(item.id)
+    },
+    async changeStatus (item, status) {
+      item.updating = true
+      try {
+        await taskService.setStatus(item.id, status, () => {
+          item.status = status
+        })
+      } finally {
+        item.updating = false
       }
     },
     formatProtocol (row, col) {
@@ -285,7 +273,7 @@ export default {
     },
     changePageSize (pageSize) {
       this.searchParams.page_size = pageSize
-      this.search()
+      this.changePage(1)
     },
     search (callback = null) {
       taskService.list(this.searchParams, (tasks, hosts) => {

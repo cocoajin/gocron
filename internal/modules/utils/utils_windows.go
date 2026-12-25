@@ -1,43 +1,35 @@
+//go:build windows
 // +build windows
 
 package utils
 
 import (
-	"errors"
+	"context"
 	"os/exec"
 	"strconv"
 	"syscall"
-
-	"golang.org/x/net/context"
+	"time"
 )
 
-type Result struct {
-	output string
-	err    error
-}
-
-// 执行shell命令，可设置执行超时时间
+// 执行 shell 命令，可设置执行超时时间。
 func ExecShell(ctx context.Context, command string) (string, error) {
-	cmd := exec.Command("cmd", "/C", command)
-	// 隐藏cmd窗口
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow: true,
-	}
-	var resultChan chan Result = make(chan Result)
-	go func() {
-		output, err := cmd.CombinedOutput()
-		resultChan <- Result{string(output), err}
-	}()
-	select {
-	case <-ctx.Done():
-		if cmd.Process.Pid > 0 {
-			exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
-			cmd.Process.Kill()
+	cmd := exec.CommandContext(ctx, "cmd", "/C", command)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	// CommandContext 只在进程成功启动后调用 Cancel。
+	cmd.Cancel = func() error {
+		kill := exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid))
+		kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if err := kill.Run(); err != nil {
+			return cmd.Process.Kill()
 		}
-		return "", errors.New("timeout killed")
-	case result := <-resultChan:
-		return ConvertEncoding(result.output), result.err
+		return nil
 	}
+	cmd.WaitDelay = 2 * time.Second
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	return ConvertEncoding(string(output)), err
 }
 
 func ConvertEncoding(outputGBK string) string {

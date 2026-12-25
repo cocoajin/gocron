@@ -2,6 +2,7 @@ package logger
 
 import (
 	"fmt"
+	"html"
 	"os"
 	"runtime"
 
@@ -24,7 +25,11 @@ const (
 )
 
 func InitLogger() {
-	config := getLogConfig()
+	InitFileLogger("log/cron.log")
+}
+
+func InitFileLogger(path string) {
+	config := getLogConfig(path)
 	l, err := seelog.LoggerFromConfigAsString(config)
 	if err != nil {
 		panic(err)
@@ -132,13 +137,13 @@ func writef(level Level, format string, v ...interface{}) {
 	}
 }
 
-func getLogConfig() string {
+func getLogConfig(path string) string {
 	config := `
     <seelog>
         <outputs formatid="main">
             %s
             <filter levels="info,critical,error,warn">
-                <file path="log/cron.log" />
+                <file path="%s" />
             </filter>
         </outputs>
         <formats>
@@ -155,7 +160,7 @@ func getLogConfig() string {
             </filter>
          `
 	}
-	config = fmt.Sprintf(config, consoleConfig)
+	config = fmt.Sprintf(config, consoleConfig, html.EscapeString(path))
 
 	return config
 }

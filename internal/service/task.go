@@ -1,14 +1,14 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/ouqiang/goutil"
 
 	"github.com/jakecoffman/cron"
 	"github.com/ouqiang/gocron/internal/models"
@@ -20,60 +20,24 @@ import (
 	pb "github.com/ouqiang/gocron/internal/modules/rpc/proto"
 )
 
-var (
-	ServiceTask Task
-)
+var ServiceTask Task
 
-var (
-	// 定时任务调度管理器
-	serviceCron *cron.Cron
+type Task struct {
+	// cron 的快照、增删和停止操作必须串行，停止后不再接收新任务。
+	mu        sync.Mutex
+	cron      *cron.Cron
+	wg        sync.WaitGroup
+	queue     chan struct{}
+	instances Instance
 
-	// 同一任务是否有实例处于运行中
-	runInstance Instance
-
-	// 任务计数-正在运行的任务
-	taskCount TaskCount
-
-	// 并发队列, 限制同时运行的任务数量
-	concurrencyQueue ConcurrencyQueue
-)
-
-// 并发队列
-type ConcurrencyQueue struct {
-	queue chan struct{}
+	// 停止操作按本次运行的日志记录定位，不依赖当前的主机配置。
+	stopMu sync.Mutex
+	stops  map[runKey]context.CancelFunc
 }
 
-func (cq *ConcurrencyQueue) Add() {
-	cq.queue <- struct{}{}
-}
-
-func (cq *ConcurrencyQueue) Done() {
-	<-cq.queue
-}
-
-// 任务计数
-type TaskCount struct {
-	wg   sync.WaitGroup
-	exit chan struct{}
-}
-
-func (tc *TaskCount) Add() {
-	tc.wg.Add(1)
-}
-
-func (tc *TaskCount) Done() {
-	tc.wg.Done()
-}
-
-func (tc *TaskCount) Exit() {
-	tc.wg.Done()
-	<-tc.exit
-}
-
-func (tc *TaskCount) Wait() {
-	tc.Add()
-	tc.wg.Wait()
-	close(tc.exit)
+type runKey struct {
+	taskID int
+	logID  int64
 }
 
 // 任务ID作为Key
@@ -81,7 +45,7 @@ type Instance struct {
 	m sync.Map
 }
 
-// tryStart atomically claims a single-instance task.
+// 原子地占用单实例任务。
 func (i *Instance) tryStart(key int) bool {
 	_, loaded := i.m.LoadOrStore(key, struct{}{})
 	return !loaded
@@ -91,8 +55,6 @@ func (i *Instance) done(key int) {
 	i.m.Delete(key)
 }
 
-type Task struct{}
-
 type TaskResult struct {
 	Result     string
 	Err        error
@@ -100,111 +62,166 @@ type TaskResult struct {
 }
 
 // 初始化任务, 从数据库取出所有任务, 添加到定时任务并运行
-func (task Task) Initialize() {
-	serviceCron = cron.New()
-	serviceCron.Start()
-	concurrencyQueue = ConcurrencyQueue{queue: make(chan struct{}, app.Setting.ConcurrencyQueue)}
-	taskCount = TaskCount{sync.WaitGroup{}, make(chan struct{})}
-	taskCount.Add()
-	go func() { taskCount.wg.Wait(); close(taskCount.exit) }()
+func (task *Task) Initialize() {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.queue != nil {
+		return
+	}
+	task.cron = cron.New()
+	task.queue = make(chan struct{}, app.Setting.ConcurrencyQueue)
+	task.stops = make(map[runKey]context.CancelFunc)
+	task.cron.Start()
 
 	logger.Info("开始初始化定时任务")
 	taskModel := new(models.Task)
 	taskNum := 0
-	page := 1
-	pageSize := 1000
-	maxPage := 1000
-	for page < maxPage {
-		taskList, err := taskModel.ActiveList(page, pageSize)
+	for page := 1; ; page++ {
+		taskList, err := taskModel.ActiveList(page, models.MaxPageSize)
 		if err != nil {
 			logger.Fatalf("定时任务初始化#获取任务列表错误: %s", err)
 		}
-		if len(taskList) == 0 {
+		for _, item := range taskList {
+			if task.schedule(item) {
+				taskNum++
+			}
+		}
+		if len(taskList) < models.MaxPageSize {
 			break
 		}
-		for _, item := range taskList {
-			task.Add(item)
-			taskNum++
-		}
-		page++
 	}
 	logger.Infof("定时任务初始化完成, 共%d个定时任务添加到调度器", taskNum)
 }
 
 // 批量添加任务
-func (task Task) BatchAdd(tasks []models.Task) {
+func (task *Task) BatchAdd(tasks []models.Task) {
 	for _, item := range tasks {
 		task.RemoveAndAdd(item)
 	}
 }
 
-// 删除任务后添加
-func (task Task) RemoveAndAdd(taskModel models.Task) {
-	task.Remove(taskModel.Id)
-	task.Add(taskModel)
-}
-
-// 添加任务
-func (task Task) Add(taskModel models.Task) {
-	if taskModel.Level == models.TaskLevelChild {
-		logger.Errorf("添加任务失败#不允许添加子任务到调度器#任务Id-%d", taskModel.Id)
+// 替换任务时，移除和重新添加要一次完成。
+func (task *Task) RemoveAndAdd(taskModel models.Task) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.cron == nil {
 		return
 	}
-	taskFunc := createJob(taskModel)
-	if taskFunc == nil {
-		logger.Error("创建任务处理Job失败,不支持的任务协议#", taskModel.Protocol)
-		return
-	}
-
-	cronName := strconv.Itoa(taskModel.Id)
-	err := goutil.PanicToError(func() {
-		serviceCron.AddFunc(taskModel.Spec, taskFunc, cronName)
-	})
-	if err != nil {
-		logger.Error("添加任务到调度器失败#", err)
-	}
+	task.cron.RemoveJob(strconv.Itoa(taskModel.Id))
+	task.schedule(taskModel)
 }
 
-func (task Task) NextRunTime(taskModel models.Task) time.Time {
-	if taskModel.Level != models.TaskLevelParent ||
-		taskModel.Status != models.Enabled {
-		return time.Time{}
+// ParseSchedule 在调用 cron 解析器前拦截会导致死循环的零步长和空字段。
+func ParseSchedule(spec string) (schedule cron.Schedule, err error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil, errors.New("定时表达式为空")
 	}
-	entries := serviceCron.Entries()
-	taskName := strconv.Itoa(taskModel.Id)
-	for _, item := range entries {
-		if item.Name == taskName {
-			return item.Next
+	for _, field := range strings.Fields(spec) {
+		for part := range strings.SplitSeq(field, ",") {
+			if part == "" {
+				return nil, errors.New("定时表达式包含空字段")
+			}
+			if _, step, ok := strings.Cut(part, "/"); ok {
+				if n, err := strconv.Atoi(step); err != nil || n <= 0 {
+					return nil, errors.New("定时表达式步长必须为正整数")
+				}
+			}
 		}
 	}
-
-	return time.Time{}
+	defer func() {
+		if e := recover(); e != nil {
+			err = fmt.Errorf("定时表达式无效: %v", e)
+		}
+	}()
+	return cron.Parse(spec), nil
 }
 
-// 停止运行中的任务
-func (task Task) Stop(ip string, port int, id int64) {
-	rpcClient.Stop(ip, port, id)
-}
-
-func (task Task) Remove(id int) {
-	serviceCron.RemoveJob(strconv.Itoa(id))
-}
-
-// 等待所有任务结束后退出
-func (task Task) WaitAndExit() {
-	serviceCron.Stop()
-	taskCount.Exit()
-}
-
-// 直接运行任务
-func (task Task) Run(taskModel models.Task) {
-	if job := createJob(taskModel); job != nil {
-		go job()
+// 调用时需持有 task.mu。
+func (task *Task) schedule(taskModel models.Task) bool {
+	if taskModel.Level != models.TaskLevelParent || taskModel.Status != models.Enabled {
+		return false
 	}
+	if createHandler(taskModel) == nil {
+		logger.Error("创建任务处理Job失败,不支持的任务协议#", taskModel.Protocol)
+		return false
+	}
+	schedule, err := ParseSchedule(taskModel.Spec)
+	if err != nil {
+		logger.Error("添加任务到调度器失败#", err)
+		return false
+	}
+	task.cron.Schedule(schedule, cron.FuncJob(func() { task.Run(taskModel) }), strconv.Itoa(taskModel.Id))
+	return true
+}
+
+// NextRunTimes 只向调度器请求一次快照。
+func (task *Task) NextRunTimes() map[int]time.Time {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.cron == nil {
+		return nil
+	}
+	entries := task.cron.Entries()
+	times := make(map[int]time.Time, len(entries))
+	for _, entry := range entries {
+		if id, err := strconv.Atoi(entry.Name); err == nil {
+			times[id] = entry.Next
+		}
+	}
+	return times
+}
+
+// 停止排队、执行或等待重试中的 SHELL 任务。
+func (task *Task) Stop(taskID int, logID int64) bool {
+	task.stopMu.Lock()
+	defer task.stopMu.Unlock()
+	key := runKey{taskID, logID}
+	cancel, ok := task.stops[key]
+	if ok {
+		delete(task.stops, key)
+		cancel()
+	}
+	return ok
+}
+
+func (task *Task) Remove(id int) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.cron != nil {
+		task.cron.RemoveJob(strconv.Itoa(id))
+	}
+}
+
+// 先关闭新任务入口，再等待已接受的任务及其子任务结束。
+func (task *Task) WaitAndExit() {
+	task.mu.Lock()
+	if task.cron != nil {
+		task.cron.Stop()
+		task.cron = nil
+	}
+	task.mu.Unlock()
+	task.wg.Wait()
+}
+
+func (task *Task) Run(taskModel models.Task) bool {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	return task.cron != nil && task.start(taskModel)
+}
+
+// 调用时需持有 task.mu，或由仍在运行的父任务启动子任务。
+func (task *Task) start(taskModel models.Task) bool {
+	handler := createHandler(taskModel)
+	if handler == nil {
+		return false
+	}
+	task.wg.Go(func() { task.runJob(handler, taskModel) })
+	return true
 }
 
 type Handler interface {
-	Run(taskModel models.Task, taskUniqueId int64) (string, error)
+	Run(ctx context.Context, taskModel models.Task, taskUniqueId int64) (string, error)
 }
 
 // HTTP任务
@@ -213,7 +230,7 @@ type HTTPHandler struct{}
 // http任务执行时间不超过300秒
 const HttpExecTimeout = 300
 
-func (h *HTTPHandler) Run(taskModel models.Task, taskUniqueId int64) (result string, err error) {
+func (h *HTTPHandler) Run(_ context.Context, taskModel models.Task, taskUniqueId int64) (result string, err error) {
 	if taskModel.Timeout <= 0 || taskModel.Timeout > HttpExecTimeout {
 		taskModel.Timeout = HttpExecTimeout
 	}
@@ -221,13 +238,8 @@ func (h *HTTPHandler) Run(taskModel models.Task, taskUniqueId int64) (result str
 	if taskModel.HttpMethod == models.TaskHTTPMethodGet {
 		resp = httpclient.Get(taskModel.Command, taskModel.Timeout)
 	} else {
-		urlFields := strings.Split(taskModel.Command, "?")
-		taskModel.Command = urlFields[0]
-		var params string
-		if len(urlFields) >= 2 {
-			params = urlFields[1]
-		}
-		resp = httpclient.PostParams(taskModel.Command, params, taskModel.Timeout)
+		url, params, _ := strings.Cut(taskModel.Command, "?")
+		resp = httpclient.PostParams(url, params, taskModel.Timeout)
 	}
 	// 返回状态码非200，均为失败
 	if resp.StatusCode != http.StatusOK {
@@ -240,7 +252,10 @@ func (h *HTTPHandler) Run(taskModel models.Task, taskUniqueId int64) (result str
 // RPC调用执行任务
 type RPCHandler struct{}
 
-func (h *RPCHandler) Run(taskModel models.Task, taskUniqueId int64) (result string, err error) {
+func (h *RPCHandler) Run(ctx context.Context, taskModel models.Task, taskUniqueId int64) (result string, err error) {
+	if len(taskModel.Hosts) == 0 {
+		return "任务节点列表为空", errors.New("任务节点列表为空")
+	}
 	taskRequest := new(pb.TaskRequest)
 	taskRequest.Timeout = int32(taskModel.Timeout)
 	taskRequest.Command = taskModel.Command
@@ -248,7 +263,7 @@ func (h *RPCHandler) Run(taskModel models.Task, taskUniqueId int64) (result stri
 	resultChan := make(chan TaskResult, len(taskModel.Hosts))
 	for _, taskHost := range taskModel.Hosts {
 		go func(th models.TaskHostDetail) {
-			output, err := rpcClient.Exec(th.Name, th.Port, taskRequest)
+			output, err := rpcClient.ExecContext(ctx, th.Name, th.Port, taskRequest)
 			errorMessage := ""
 			if err != nil {
 				errorMessage = err.Error()
@@ -260,17 +275,17 @@ func (h *RPCHandler) Run(taskModel models.Task, taskUniqueId int64) (result stri
 		}(taskHost)
 	}
 
-	var aggregationErr error = nil
-	aggregationResult := ""
+	var aggregationErr error
+	var aggregationResult strings.Builder
 	for i := 0; i < len(taskModel.Hosts); i++ {
 		taskResult := <-resultChan
-		aggregationResult += taskResult.Result
+		aggregationResult.WriteString(taskResult.Result)
 		if taskResult.Err != nil {
 			aggregationErr = taskResult.Err
 		}
 	}
 
-	return aggregationResult, aggregationErr
+	return aggregationResult.String(), aggregationErr
 }
 
 // 创建任务日志
@@ -301,7 +316,9 @@ func updateTaskLog(taskLogId int64, taskResult TaskResult) (int64, error) {
 	taskLogModel := new(models.TaskLog)
 	var status models.Status
 	result := taskResult.Result
-	if taskResult.Err != nil {
+	if errors.Is(taskResult.Err, context.Canceled) {
+		status = models.Cancel
+	} else if taskResult.Err != nil {
 		status = models.Failure
 	} else {
 		status = models.Finish
@@ -314,37 +331,62 @@ func updateTaskLog(taskLogId int64, taskResult TaskResult) (int64, error) {
 
 }
 
-func createJob(taskModel models.Task) cron.FuncJob {
-	handler := createHandler(taskModel)
-	if handler == nil {
-		return nil
-	}
-	taskFunc := func() {
-		taskCount.Add()
-		defer taskCount.Done()
-
-		if taskModel.Multi == 0 {
-			if !runInstance.tryStart(taskModel.Id) {
-				createTaskLog(taskModel, models.Cancel)
-				return
-			}
-			defer runInstance.done(taskModel.Id)
-		}
-		taskLogId := beforeExecJob(taskModel)
-		if taskLogId <= 0 {
+func (task *Task) runJob(handler Handler, taskModel models.Task) {
+	if taskModel.Multi == 0 {
+		if !task.instances.tryStart(taskModel.Id) {
+			createTaskLog(taskModel, models.Cancel)
 			return
 		}
-
-		concurrencyQueue.Add()
-		defer concurrencyQueue.Done()
-
-		logger.Infof("开始执行任务#%s#命令-%s", taskModel.Name, taskModel.Command)
-		taskResult := execJob(handler, taskModel, taskLogId)
-		logger.Infof("任务完成#%s#命令-%s", taskModel.Name, taskModel.Command)
-		afterExecJob(taskModel, taskResult, taskLogId)
+		defer task.instances.done(taskModel.Id)
 	}
 
-	return taskFunc
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if taskModel.Protocol == models.TaskRPC {
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		// 日志可见后，停止请求须等待取消函数登记完成。
+		task.stopMu.Lock()
+	}
+	logID, err := createTaskLog(taskModel, models.Running)
+	key := runKey{taskModel.Id, logID}
+	if cancel != nil {
+		if err == nil {
+			task.stops[key] = cancel
+		}
+		task.stopMu.Unlock()
+	}
+	if err != nil {
+		logger.Error("任务开始执行#写入任务日志失败-", err)
+		return
+	}
+
+	var result TaskResult
+	select {
+	case task.queue <- struct{}{}:
+		logger.Infof("开始执行任务#%s", taskModel.Name)
+		result = execJob(ctx, handler, taskModel, logID)
+		<-task.queue
+		logger.Infof("任务完成#%s", taskModel.Name)
+	case <-ctx.Done():
+	}
+
+	if cancel != nil {
+		task.stopMu.Lock()
+		delete(task.stops, key)
+		task.stopMu.Unlock()
+		if ctx.Err() != nil {
+			result.Err = ctx.Err()
+			result.Result = "手动停止"
+		}
+	}
+	if _, err := updateTaskLog(logID, result); err != nil {
+		logger.Error("任务结束#更新任务日志失败-", err)
+	}
+	if !errors.Is(result.Err, context.Canceled) {
+		go SendNotification(taskModel, result)
+		task.execDependencyTask(taskModel, result)
+	}
 }
 
 func createHandler(taskModel models.Task) Handler {
@@ -359,33 +401,8 @@ func createHandler(taskModel models.Task) Handler {
 	return handler
 }
 
-// 任务前置操作
-func beforeExecJob(taskModel models.Task) (taskLogId int64) {
-	taskLogId, err := createTaskLog(taskModel, models.Running)
-	if err != nil {
-		logger.Error("任务开始执行#写入任务日志失败-", err)
-		return
-	}
-	logger.Debugf("任务命令-%s", taskModel.Command)
-
-	return taskLogId
-}
-
-// 任务执行后置操作
-func afterExecJob(taskModel models.Task, taskResult TaskResult, taskLogId int64) {
-	_, err := updateTaskLog(taskLogId, taskResult)
-	if err != nil {
-		logger.Error("任务结束#更新任务日志失败-", err)
-	}
-
-	// 发送邮件
-	go SendNotification(taskModel, taskResult)
-	// 执行依赖任务
-	go execDependencyTask(taskModel, taskResult)
-}
-
 // 执行依赖任务, 多个任务并发执行
-func execDependencyTask(taskModel models.Task, taskResult TaskResult) {
+func (task *Task) execDependencyTask(taskModel models.Task, taskResult TaskResult) {
 	// 父任务才能执行子任务
 	if taskModel.Level != models.TaskLevelParent {
 		return
@@ -413,9 +430,9 @@ func execDependencyTask(taskModel models.Task, taskResult TaskResult) {
 	if len(tasks) == 0 {
 		logger.Errorf("依赖任务列表为空#主任务ID-%d", taskModel.Id)
 	}
-	for _, task := range tasks {
-		task.Spec = fmt.Sprintf("依赖任务(主任务ID-%d)", taskModel.Id)
-		ServiceTask.Run(task)
+	for _, child := range tasks {
+		child.Spec = fmt.Sprintf("依赖任务(主任务ID-%d)", taskModel.Id)
+		task.start(child)
 	}
 }
 
@@ -458,7 +475,7 @@ func SendNotification(taskModel models.Task, taskResult TaskResult) {
 }
 
 // 执行具体任务
-func execJob(handler Handler, taskModel models.Task, taskUniqueId int64) (result TaskResult) {
+func execJob(ctx context.Context, handler Handler, taskModel models.Task, taskUniqueId int64) (result TaskResult) {
 	defer func() {
 		if err := recover(); err != nil {
 			logger.Error("panic#service/task.go:execJob#", err)
@@ -466,30 +483,28 @@ func execJob(handler Handler, taskModel models.Task, taskUniqueId int64) (result
 			result.Result = result.Err.Error()
 		}
 	}()
-	// 默认只运行任务一次
-	var execTimes int = 1
-	if taskModel.RetryTimes > 0 {
-		execTimes += int(taskModel.RetryTimes)
-	}
-	var i int = 0
-	var output string
-	var err error
-	for i < execTimes {
-		output, err = handler.Run(taskModel, taskUniqueId)
-		if err == nil {
-			return TaskResult{Result: output, Err: err, RetryTimes: int8(i)}
+	for {
+		if ctx.Err() != nil {
+			result.Err = ctx.Err()
+			return result
 		}
-		i++
-		if i < execTimes {
-			logger.Warnf("任务执行失败#任务id-%d#重试第%d次#输出-%s#错误-%s", taskModel.Id, i, output, err.Error())
-			if taskModel.RetryInterval > 0 {
-				time.Sleep(time.Duration(taskModel.RetryInterval) * time.Second)
-			} else {
-				// 默认重试间隔时间，每次递增1分钟
-				time.Sleep(time.Duration(i) * time.Minute)
-			}
+		result.Result, result.Err = handler.Run(ctx, taskModel, taskUniqueId)
+		if result.Err == nil || result.RetryTimes >= taskModel.RetryTimes {
+			return result
+		}
+		nextRetry := result.RetryTimes + 1
+		logger.Warnf("任务执行失败#任务id-%d#重试第%d次#错误-%s", taskModel.Id, nextRetry, result.Err)
+		delay := time.Duration(taskModel.RetryInterval) * time.Second
+		if delay <= 0 {
+			// 默认重试间隔时间，每次递增1分钟
+			delay = time.Duration(nextRetry) * time.Minute
+		}
+		select {
+		case <-ctx.Done():
+			result.Err = ctx.Err()
+			return result
+		case <-time.After(delay):
+			result.RetryTimes = nextRetry
 		}
 	}
-
-	return TaskResult{Result: output, Err: err, RetryTimes: taskModel.RetryTimes}
 }

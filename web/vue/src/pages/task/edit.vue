@@ -3,7 +3,6 @@
     <task-sidebar></task-sidebar>
     <el-main>
       <el-form ref="form" :model="form" :rules="formRules" label-width="180px">
-        <el-input v-model="form.id" type="hidden"></el-input>
         <el-row>
           <el-col :span="12">
             <el-form-item label="任务名称" prop="name">
@@ -295,13 +294,13 @@ export default {
           {required: true, message: '请输入命令', trigger: 'blur'}
         ],
         timeout: [
-          {type: 'number', required: true, message: '请输入有效的任务超时时间', trigger: 'blur'}
+          {type: 'integer', min: 0, max: 86400, required: true, message: '超时时间应为 0-86400 的整数', trigger: 'blur'}
         ],
         retry_times: [
-          {type: 'number', required: true, message: '请输入有效的任务执行失败重试次数', trigger: 'blur'}
+          {type: 'integer', min: 0, max: 10, required: true, message: '重试次数应为 0-10 的整数', trigger: 'blur'}
         ],
         retry_interval: [
-          {type: 'number', required: true, message: '请输入有效的任务执行失败，重试间隔时间', trigger: 'blur'}
+          {type: 'integer', min: 0, max: 3600, required: true, message: '重试间隔应为 0-3600 的整数', trigger: 'blur'}
         ],
         notify_keyword: [
           {required: true, message: '请输入要匹配的任务执行输出关键字', trigger: 'blur'}
@@ -478,6 +477,10 @@ export default {
     submit () {
       this.$refs['form'].validate((valid) => {
         if (!valid) {
+          return false
+        }
+        if (this.form.protocol === 1 && this.form.timeout > 300) {
+          this.$message.error('HTTP任务超时时间不能超过300秒')
           return false
         }
         if (this.form.protocol === 2 && this.selectedHosts.length === 0) {

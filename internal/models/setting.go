@@ -2,6 +2,9 @@ package models
 
 import (
 	"encoding/json"
+	"errors"
+
+	"xorm.io/xorm"
 )
 
 type Setting struct {
@@ -129,11 +132,18 @@ func (setting *Setting) RemoveChannel(id int) (int64, error) {
 
 // endregion
 
+type mailServer struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	User     string `json:"user"`
+	Password string `json:"password"`
+}
+
 type Mail struct {
 	Host      string     `json:"host"`
 	Port      int        `json:"port"`
 	User      string     `json:"user"`
-	Password  string     `json:"password"`
+	Password  string     `json:"-"`
 	MailUsers []MailUser `json:"mail_users"`
 	Template  string     `json:"template"`
 }
@@ -163,7 +173,10 @@ func (setting *Setting) formatMail(list []Setting, mail *Mail) {
 	for _, v := range list {
 		switch v.Key {
 		case MailServerKey:
-			json.Unmarshal([]byte(v.Value), mail)
+			var server mailServer
+			if json.Unmarshal([]byte(v.Value), &server) == nil {
+				mail.Host, mail.Port, mail.User, mail.Password = server.Host, server.Port, server.User, server.Password
+			}
 		case MailUserKey:
 			json.Unmarshal([]byte(v.Value), &mailUser)
 			mailUser.Id = v.Id
@@ -175,8 +188,32 @@ func (setting *Setting) formatMail(list []Setting, mail *Mail) {
 	}
 }
 
-func (setting *Setting) UpdateMail(config, template string) error {
-	return updateSettings(MailCode, map[string]string{MailServerKey: config, MailTemplateKey: template})
+var ErrMailPasswordRequired = errors.New("首次配置或更换邮件服务器、端口、账号后请重新输入密码")
+
+func (setting *Setting) UpdateMail(mail Mail, template string) error {
+	_, err := Db.Transaction(func(session *xorm.Session) (any, error) {
+		server := mailServer{Host: mail.Host, Port: mail.Port, User: mail.User, Password: mail.Password}
+		if server.Password == "" {
+			// 仅修改模板时沿用原密码；更换服务器或账号须重新输入。
+			var row Setting
+			found, err := session.Where("code = ? AND `key` = ?", MailCode, MailServerKey).Get(&row)
+			if err != nil {
+				return nil, err
+			}
+			var old mailServer
+			if !found || json.Unmarshal([]byte(row.Value), &old) != nil || old.Password == "" ||
+				old.Host != server.Host || old.User != server.User || old.Port != server.Port {
+				return nil, ErrMailPasswordRequired
+			}
+			server.Password = old.Password
+		}
+		config, err := json.Marshal(server)
+		if err != nil {
+			return nil, err
+		}
+		return nil, saveSettings(session, MailCode, map[string]string{MailServerKey: string(config), MailTemplateKey: template})
+	})
+	return err
 }
 
 func (setting *Setting) CreateMailUser(username, email string) (int64, error) {
@@ -235,18 +272,23 @@ func (setting *Setting) UpdateWebHook(url, template string) error {
 
 // endregion
 
-// Notification settings must either all be saved or all remain unchanged.
+// 同一通知渠道的配置项必须全部写入，缺少任一行时也应回滚。
 func updateSettings(code string, values map[string]string) error {
-	session := Db.NewSession()
-	defer session.Close()
-	if err := session.Begin(); err != nil {
-		return err
-	}
-	defer session.Rollback()
+	_, err := Db.Transaction(func(session *xorm.Session) (any, error) {
+		return nil, saveSettings(session, code, values)
+	})
+	return err
+}
+
+func saveSettings(session *xorm.Session, code string, values map[string]string) error {
 	for key, value := range values {
-		if _, err := session.Where("code = ? AND `key` = ?", code, key).Cols("value").Update(&Setting{Value: value}); err != nil {
+		n, err := session.Where("code = ? AND `key` = ?", code, key).Cols("value").Update(&Setting{Value: value})
+		if err != nil {
 			return err
 		}
+		if n != 1 {
+			return errors.New("通知配置不存在或重复")
+		}
 	}
-	return session.Commit()
+	return nil
 }

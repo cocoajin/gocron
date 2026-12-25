@@ -1,6 +1,7 @@
 package routers
 
 import (
+	"crypto/subtle"
 	"io"
 	"log"
 	"net/http"
@@ -64,7 +65,7 @@ func Register(m *macaron.Macaron) {
 		m.Post("/store", binding.Bind(install.InstallForm{}), install.Store)
 		m.Get("/status", func(ctx *macaron.Context) string {
 			jsonResp := utils.JsonResponse{}
-			return jsonResp.Success("", app.Installed)
+			return jsonResp.Success("", app.Installed.Load())
 		})
 	})
 
@@ -149,7 +150,12 @@ func Register(m *macaron.Macaron) {
 
 // 中间件注册
 func RegisterMiddleware(m *macaron.Macaron) {
-	m.Use(macaron.Logger())
+	// 请求参数可能包含签名或凭证，日志只保留路径。
+	m.Use(func(ctx *macaron.Context, out *log.Logger) {
+		start := time.Now()
+		ctx.Next()
+		out.Printf("%s %s %d %s", ctx.Req.Method, ctx.Req.URL.EscapedPath(), ctx.Resp.Status(), time.Since(start))
+	})
 	m.Use(macaron.Recovery())
 	if macaron.Env != macaron.DEV {
 		m.Use(gzip.Gziper())
@@ -177,7 +183,7 @@ func RegisterMiddleware(m *macaron.Macaron) {
 
 /** 检测应用是否已安装 **/
 func checkAppInstall(ctx *macaron.Context) {
-	if app.Installed {
+	if app.Installed.Load() {
 		return
 	}
 	if strings.HasPrefix(ctx.Req.URL.Path, "/install") || ctx.Req.URL.Path == "/" {
@@ -191,7 +197,7 @@ func checkAppInstall(ctx *macaron.Context) {
 
 // IP验证, 通过反向代理访问gocron，需设置Header X-Real-IP才能获取到客户端真实IP
 func ipAuth(ctx *macaron.Context) {
-	if !app.Installed {
+	if !app.Installed.Load() {
 		return
 	}
 	allowIpsStr := app.Setting.AllowIps
@@ -213,7 +219,7 @@ func ipAuth(ctx *macaron.Context) {
 
 // 用户认证
 func userAuth(ctx *macaron.Context) {
-	if !app.Installed {
+	if !app.Installed.Load() {
 		return
 	}
 	user.RestoreToken(ctx)
@@ -238,7 +244,7 @@ func userAuth(ctx *macaron.Context) {
 
 // URL权限验证
 func urlAuth(ctx *macaron.Context) {
-	if !app.Installed {
+	if !app.Installed.Load() {
 		return
 	}
 	if user.IsAdmin(ctx) {
@@ -273,7 +279,7 @@ func urlAuth(ctx *macaron.Context) {
 
 /** API接口签名验证 **/
 func apiAuth(ctx *macaron.Context) {
-	if !app.Installed {
+	if !app.Installed.Load() {
 		return
 	}
 	if !app.Setting.ApiSignEnable {
@@ -294,7 +300,7 @@ func apiAuth(ctx *macaron.Context) {
 		ctx.Write([]byte(msg))
 		return
 	}
-	if time < (currentTimestamp - 1800) {
+	if time < currentTimestamp-1800 || time > currentTimestamp+1800 {
 		msg := json.CommonFailure("time无效")
 		ctx.Write([]byte(msg))
 		return
@@ -307,7 +313,7 @@ func apiAuth(ctx *macaron.Context) {
 	}
 	raw := apiKey + strconv.FormatInt(time, 10) + strings.TrimSpace(ctx.Req.URL.Path) + apiSecret
 	realSign := utils.Md5(raw)
-	if sign != realSign {
+	if subtle.ConstantTimeCompare([]byte(sign), []byte(realSign)) != 1 {
 		msg := json.CommonFailure("签名验证失败")
 		ctx.Write([]byte(msg))
 		return

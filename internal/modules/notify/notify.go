@@ -2,18 +2,17 @@ package notify
 
 import (
 	"bytes"
-	"fmt"
+	"encoding/json"
 	"html/template"
+	"net/http"
+	texttemplate "text/template"
 	"time"
 
+	"github.com/ouqiang/gocron/internal/modules/httpclient"
 	"github.com/ouqiang/gocron/internal/modules/logger"
 )
 
 type Message map[string]interface{}
-
-type Notifiable interface {
-	Send(msg Message)
-}
 
 var queue = make(chan Message, 100)
 
@@ -28,49 +27,93 @@ func Push(msg Message) {
 
 func run() {
 	for msg := range queue {
-		// 根据任务配置发送通知
-		taskType, taskTypeOk := msg["task_type"]
-		_, taskReceiverIdOk := msg["task_receiver_id"]
-		_, nameOk := msg["name"]
-		_, outputOk := msg["output"]
-		_, statusOk := msg["status"]
-		if !taskTypeOk || !taskReceiverIdOk || !nameOk || !outputOk || !statusOk {
-			logger.Errorf("#notify#参数不完整#%+v", msg)
+		taskType, ok := msg["task_type"].(int8)
+		_, hasReceivers := msg["task_receiver_id"].(string)
+		if !ok || !hasReceivers || msg["name"] == nil || msg["output"] == nil || msg["status"] == nil {
+			logger.Error("#notify#参数不完整")
 			continue
 		}
-		msg["content"] = fmt.Sprintf("============\n============\n============\n任务名称: %s\n状态: %s\n输出:\n %s\n", msg["name"], msg["status"], msg["output"])
-		logger.Debugf("%+v", msg)
-		switch taskType.(int8) {
+		switch taskType {
 		case 1:
-			// 邮件
-			mail := Mail{}
-			go mail.Send(msg)
+			go new(Mail).Send(msg)
 		case 2:
-			// Slack
-			slack := Slack{}
-			go slack.Send(msg)
+			go new(Slack).Send(msg)
 		case 3:
-			// WebHook
-			webHook := WebHook{}
-			go webHook.Send(msg)
+			go new(WebHook).Send(msg)
 		}
-		time.Sleep(1 * time.Second)
+		time.Sleep(time.Second)
 	}
 }
 
-func parseNotifyTemplate(notifyTemplate string, msg Message) string {
-	tmpl, err := template.New("notify").Parse(notifyTemplate)
-	if err != nil {
-		return fmt.Sprintf("解析通知模板失败: %s", err)
-	}
-	var buf bytes.Buffer
-	tmpl.Execute(&buf, map[string]interface{}{
+type templateFormat int
+
+const (
+	mailHTML templateFormat = iota
+	slackText
+	webhookJSON
+)
+
+// 邮件保留 HTML 上下文转义，Slack 使用纯文本，Webhook 模板中的字符串占位符自带引号。
+func renderTemplate(source string, msg Message, format templateFormat) (string, error) {
+	fields := map[string]any{
 		"TaskId":   msg["task_id"],
 		"TaskName": msg["name"],
 		"Status":   msg["status"],
 		"Result":   msg["output"],
-		"Remark": msg["remark"],
-	})
+		"Remark":   msg["remark"],
+	}
+	var buf bytes.Buffer
+	if format == mailHTML {
+		tmpl, err := template.New("mail").Parse(source)
+		if err != nil {
+			return "", err
+		}
+		if err := tmpl.Execute(&buf, fields); err != nil {
+			return "", err
+		}
+		return buf.String(), nil
+	}
 
-	return buf.String()
+	if format == webhookJSON {
+		for key, value := range fields {
+			if s, ok := value.(string); ok {
+				// 仅移除编码器添加的首尾引号，保留 JSON 字符串内的转义。
+				encoded, err := json.Marshal(s)
+				if err != nil {
+					return "", err
+				}
+				fields[key] = string(encoded[1 : len(encoded)-1])
+			}
+		}
+	}
+	tmpl, err := texttemplate.New("notify").Parse(source)
+	if err != nil {
+		return "", err
+	}
+	if err := tmpl.Execute(&buf, fields); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+const (
+	maxAttempts = 3
+	retryDelay  = 2 * time.Second
+)
+
+// 只重试连接错误、超时、限流和服务端故障，避免成功通知被重复发送。
+func sendJSON(channel, url, body string) {
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		status := httpclient.PostJson(url, body, 30).StatusCode
+		if status >= 200 && status < 300 {
+			return
+		}
+		retry := status == 0 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
+		if !retry || attempt == maxAttempts {
+			// 响应和错误信息可能包含接收地址、令牌或原始内容。
+			logger.Errorf("%s#发送消息失败#HTTP状态码-%d#尝试次数-%d", channel, status, attempt)
+			return
+		}
+		time.Sleep(retryDelay)
+	}
 }

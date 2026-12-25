@@ -7,14 +7,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	macaron "gopkg.in/macaron.v1"
-
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/ouqiang/gocron/internal/modules/app"
 	"github.com/ouqiang/gocron/internal/modules/logger"
 	"github.com/ouqiang/gocron/internal/modules/setting"
 	"xorm.io/xorm"
-	"xorm.io/xorm/log"
 	"xorm.io/xorm/names"
 )
 
@@ -58,7 +55,7 @@ func (model *BaseModel) parsePageAndPageSize(params CommonMap) {
 	if model.Page <= 0 {
 		model.Page = Page
 	}
-	if model.PageSize <= 0 {
+	if model.PageSize <= 0 || model.PageSize > MaxPageSize {
 		model.PageSize = MaxPageSize
 	}
 }
@@ -69,21 +66,21 @@ func (model *BaseModel) pageLimitOffset() int {
 
 // CreateDb opens the local database, failing before the scheduler starts on errors.
 func CreateDb() *xorm.Engine {
-	engine, err := CreateTmpDb(app.Setting)
+	engine, err := openSQLite(app.Setting, false)
 	if err != nil {
 		logger.Fatal("打开 SQLite 数据库失败", err)
 	}
 	TablePrefix = app.Setting.Db.Prefix
-	if macaron.Env == macaron.DEV {
-		engine.ShowSQL(true)
-		engine.Logger().SetLevel(log.LOG_DEBUG)
-	}
 	return engine
 }
 
 // CreateTmpDb uses a single connection to serialize writes. WAL and busy_timeout
 // also allow SQLite readers and backup tools to access the file safely.
 func CreateTmpDb(s *setting.Setting) (*xorm.Engine, error) {
+	return openSQLite(s, true)
+}
+
+func openSQLite(s *setting.Setting, create bool) (*xorm.Engine, error) {
 	if s.Db.Engine != "sqlite3" && s.Db.Engine != "sqlite" {
 		return nil, fmt.Errorf("仅支持 SQLite，请使用 db.engine=sqlite3")
 	}
@@ -101,18 +98,25 @@ func CreateTmpDb(s *setting.Setting) (*xorm.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, err
+	if create {
+		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return nil, err
+		}
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
+		}
+		if err = file.Close(); err != nil {
+			return nil, err
+		}
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err = file.Close(); err != nil {
-		return nil, err
+	// 已安装的实例只允许打开现有文件，路径错误时不能悄悄创建空库。
+	path = filepath.ToSlash(path)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
 	}
 	u := url.URL{Scheme: "file", Path: path}
-	q := url.Values{"_busy_timeout": {"10000"}, "_journal_mode": {"WAL"}, "_synchronous": {"FULL"}, "_foreign_keys": {"on"}, "_txlock": {"immediate"}}
+	q := url.Values{"mode": {"rw"}, "_busy_timeout": {"10000"}, "_journal_mode": {"WAL"}, "_synchronous": {"FULL"}, "_foreign_keys": {"on"}, "_txlock": {"immediate"}}
 	u.RawQuery = q.Encode()
 	engine, err := xorm.NewEngine("sqlite3", u.String())
 	if err != nil {

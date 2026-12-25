@@ -10,13 +10,21 @@ import (
 	"golang.org/x/crypto/argon2"
 )
 
-// Argon2id accepts arbitrary password lengths without bcrypt's 72-byte limit.
+// 单次 Argon2id 计算使用 64 MiB，登录、安装和改密共用并发上限。
+var passwordHashSlots = make(chan struct{}, 2)
+
+func derivePasswordHash(password string, salt []byte) []byte {
+	passwordHashSlots <- struct{}{}
+	defer func() { <-passwordHashSlots }()
+	return argon2.IDKey([]byte(password), salt, 3, 64*1024, 2, 32)
+}
+
 func hashPassword(password string) (string, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	hash := argon2.IDKey([]byte(password), salt, 3, 64*1024, 2, 32)
+	hash := derivePasswordHash(password, salt)
 	encode := base64.RawStdEncoding.EncodeToString
 	return fmt.Sprintf("$argon2id$v=19$m=65536,t=3,p=2$%s$%s", encode(salt), encode(hash)), nil
 }
@@ -34,6 +42,6 @@ func verifyPassword(password, encoded string) bool {
 	if err != nil || len(expected) != 32 {
 		return false
 	}
-	actual := argon2.IDKey([]byte(password), salt, 3, 64*1024, 2, 32)
+	actual := derivePasswordHash(password, salt)
 	return subtle.ConstantTimeCompare(actual, expected) == 1
 }

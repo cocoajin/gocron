@@ -29,12 +29,12 @@
           </el-select>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" @click="search()">搜索</el-button>
+          <el-button type="primary" @click="changePage(1)">搜索</el-button>
         </el-form-item>
       </el-form>
       <el-row type="flex" justify="end">
         <el-col :span="3">
-          <el-button type="danger" v-if="this.$store.getters.user.isAdmin" @click="clearLog">清空日志</el-button>
+          <el-button type="danger" v-if="isAdmin" @click="clearLog">清空日志</el-button>
         </el-col>
         <el-col :span="2">
           <el-button type="info" @click="refresh">刷新</el-button>
@@ -44,11 +44,10 @@
         background
         layout="prev, pager, next, sizes, total"
         :total="logTotal"
-        :page-size="20"
-        @size-change="changePageSize"
-        @current-change="changePage"
-        @prev-click="changePage"
-        @next-click="changePage">
+        :current-page="searchParams.page"
+        :page-size="searchParams.page_size"
+        @update:current-page="changePage"
+        @update:page-size="changePageSize">
       </el-pagination>
       <el-table
         :data="logs"
@@ -111,7 +110,7 @@
         </el-table-column>
         <el-table-column
           label="执行结果"
-          width="120" v-if="this.isAdmin">
+          width="120" v-if="isAdmin">
           <template #default="scope">
             <el-button type="success"
                        v-if="scope.row.status === 2"
@@ -223,7 +222,7 @@ export default {
     },
     changePageSize (pageSize) {
       this.searchParams.page_size = pageSize
-      this.search()
+      this.changePage(1)
     },
     search (callback = null) {
       taskLogService.list(this.searchParams, (data) => {

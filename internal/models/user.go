@@ -2,13 +2,18 @@ package models
 
 import (
 	"crypto/subtle"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/ouqiang/gocron/internal/modules/utils"
+	"xorm.io/xorm"
 )
 
-const PasswordSaltLength = 6
+var (
+	ErrLastAdmin    = errors.New("请至少保留一名启用的管理员")
+	ErrUserNotFound = errors.New("用户不存在")
+)
 
 // 用户model
 type User struct {
@@ -26,7 +31,6 @@ type User struct {
 
 // 新增
 func (user *User) Create() (insertId int, err error) {
-	user.Status = Enabled
 	user.Salt = ""
 	user.Password, err = hashPassword(user.Password)
 	if err != nil {
@@ -43,20 +47,65 @@ func (user *User) Create() (insertId int, err error) {
 
 // 更新
 func (user *User) Update(id int, data CommonMap) (int64, error) {
-	return Db.Table(user).ID(id).Update(data)
+	return changeUser(func(session *xorm.Session) (int64, error) {
+		return session.Table(user).ID(id).Update(data)
+	})
+}
+
+// 编辑、停用和删除共用事务检查，避免并发修改让所有管理员失去访问权限。
+func changeUser(change func(*xorm.Session) (int64, error)) (int64, error) {
+	session := Db.NewSession()
+	defer session.Close()
+	if err := session.Begin(); err != nil {
+		return 0, err
+	}
+	defer session.Rollback()
+	n, err := change(session)
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, ErrUserNotFound
+	}
+	active, err := session.Where("is_admin = ? AND status = ?", 1, Enabled).Exist(new(User))
+	if err != nil {
+		return 0, err
+	}
+	if !active {
+		return 0, ErrLastAdmin
+	}
+	return n, session.Commit()
 }
 
 func (user *User) UpdatePassword(id int, password string) (int64, error) {
+	return updatePassword(id, password, "")
+}
+
+// 本人改密时，确保验密后没有其他请求重置密码。
+func (user *User) UpdateOwnPassword(password string) (int64, error) {
+	if user.Id <= 0 || user.Password == "" {
+		return 0, ErrUserNotFound
+	}
+	return updatePassword(user.Id, password, user.Password)
+}
+
+func updatePassword(id int, password string, previousHash string) (int64, error) {
 	safePassword, err := hashPassword(password)
 	if err != nil {
 		return 0, err
 	}
-	return user.Update(id, CommonMap{"password": safePassword, "salt": ""})
+	session := Db.Table(new(User)).ID(id)
+	if previousHash != "" {
+		session = session.Where("password = ? AND status = ?", previousHash, Enabled)
+	}
+	return session.Update(CommonMap{"password": safePassword, "salt": ""})
 }
 
 // 删除
 func (user *User) Delete(id int) (int64, error) {
-	return Db.ID(id).Delete(user)
+	return changeUser(func(session *xorm.Session) (int64, error) {
+		return session.ID(id).Delete(new(User))
+	})
 }
 
 // 禁用
@@ -84,7 +133,7 @@ func (user *User) Match(username, password string) bool {
 	if strings.HasPrefix(user.Password, "$argon2id$") {
 		return verifyPassword(password, user.Password)
 	}
-	// A valid old MD5 login transparently upgrades the stored hash.
+	// 旧账号首次成功登录后自动升级密码哈希。
 	legacy := utils.Md5(password + user.Salt)
 	if len(user.Password) != 32 || subtle.ConstantTimeCompare([]byte(legacy), []byte(user.Password)) != 1 {
 		return false

@@ -2,14 +2,11 @@
   <el-container>
     <el-main>
       <el-form ref="form" :model="form" :rules="formRules" label-width="100px" style="width: 500px;">
-        <el-form-item>
-          <el-input v-model="form.id" type="hidden"></el-input>
-        </el-form-item>
         <el-form-item label="节点名称" prop="alias">
-          <el-input v-model="form.alias"></el-input>
+          <el-input v-model.trim="form.alias"></el-input>
         </el-form-item>
         <el-form-item label="主机名" prop="name">
-          <el-input v-model="form.name"></el-input>
+          <el-input v-model.trim="form.name"></el-input>
         </el-form-item>
         <el-form-item label="端口" prop="port">
           <el-input v-model.number="form.port"></el-input>
@@ -51,7 +48,7 @@ export default {
         ],
         port: [
           {required: true, message: '请输入端口', trigger: 'blur'},
-          {type: 'number', message: '端口无效'}
+          {type: 'integer', min: 1, max: 65535, message: '端口范围为 1-65535'}
         ],
         alias: [
           {required: true, message: '请输入节点名称', trigger: 'blur'}

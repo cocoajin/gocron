@@ -1,77 +1,271 @@
 #!/usr/bin/env python3
-"""Exercise the packaged scheduler + node using isolated SQLite data and loopback ports."""
-import json, os, pathlib, socket, sqlite3, subprocess, tempfile, time, urllib.parse, urllib.request
+"""使用临时 SQLite 数据和本地回环端口测试调度器与执行节点。"""
+import json
+import os
+import pathlib
+import re
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
+
 def port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1',0)); return s.getsockname()[1]
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def wait_for(check, message, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = check()
+        if result:
+            return result
+        time.sleep(.05)
+    raise AssertionError(message)
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise
+
+
+def exited(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
 
 with tempfile.TemporaryDirectory(prefix='gocron-smoke-') as directory:
+    data_dir = pathlib.Path(directory)
     webport, nodeport = port(), port()
+    while nodeport == webport:
+        nodeport = port()
     base = f'http://127.0.0.1:{webport}'
     env = dict(os.environ, GOCRON_DATA_DIR=directory)
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     token = ''
-    def api(path, data=None, authenticated=True):
+
+    def api(path, data=None, *, expected=0, auth=None):
         body = None if data is None else urllib.parse.urlencode(data).encode()
-        req = urllib.request.Request(base+'/api'+path, data=body)
-        if authenticated and token: req.add_header('Auth-Token',token)
-        with urllib.request.urlopen(req,timeout=10) as response: result=json.load(response)
-        assert result['code']==0, (path,result)
+        req = urllib.request.Request(base + '/api' + path, data=body)
+        credential = token if auth is None else auth
+        if credential:
+            req.add_header('Auth-Token', credential)
+        with http.open(req, timeout=10) as response:
+            result = json.load(response)
+        # 失败时只输出接口与错误码，避免将登录令牌写到测试日志中。
+        assert result['code'] == expected, (path, expected, result['code'])
         return result['data']
+
+    def login(name, password, expected=0):
+        return api('/user/login', dict(username=name, password=password), expected=expected, auth='')
+
     def start_web():
-        p=subprocess.Popen([str(ROOT/'bin/gocron'),'web','--host','127.0.0.1','-p',str(webport)],cwd=directory,env=env,stdout=output,stderr=output)
-        for _ in range(100):
-            if p.poll() is not None: raise RuntimeError('scheduler failed to start')
-            try: api('/install/status',authenticated=False); return p
-            except OSError: time.sleep(.1)
-        p.terminate(); p.wait(10); raise RuntimeError('startup timed out')
-    def stop(p):
-        if p.poll() is None: p.terminate(); p.wait(timeout=15)
-    with open(pathlib.Path(directory)/'smoke.log','w+') as output:
-        node=subprocess.Popen([str(ROOT/'bin/gocron-node'),'-s',f'127.0.0.1:{nodeport}'],cwd=directory,stdout=output,stderr=output)
-        web=None
+        process = subprocess.Popen(
+            [str(ROOT / 'bin/gocron'), 'web', '-p', str(webport)],
+            cwd=directory, env=env, stdout=output, stderr=output)
+
+        def ready():
+            if process.poll() is not None:
+                raise RuntimeError('scheduler failed to start')
+            try:
+                api('/install/status', auth='')
+                return True
+            except OSError:
+                return False
+
         try:
-            for _ in range(100):
-                if node.poll() is not None: raise RuntimeError('node failed to start')
-                try:
-                    with socket.create_connection(('127.0.0.1', nodeport), timeout=.1): break
-                except OSError: time.sleep(.1)
-            web=start_web()
-            assert api('/install/status',authenticated=False) is False
-            api('/install/store',dict(db_type='sqlite3',admin_username='tester',admin_password='test-password-123',confirm_admin_password='test-password-123',admin_email='tester@example.test'),False)
-            token=api('/user/login',dict(username='tester',password='test-password-123'),False)['token']
-            api('/host/store',dict(name='127.0.0.1',alias='Local smoke node',port=nodeport))
-            hosts=api('/host')['data']; hid=hosts[0]['id']
+            wait_for(ready, 'scheduler startup timed out')
+            return process
+        except BaseException:
+            stop(process)
+            raise
+
+    def node_ready():
+        if node.poll() is not None:
+            raise RuntimeError('node failed to start')
+        try:
+            with socket.create_connection(('127.0.0.1', nodeport), timeout=.1):
+                return True
+        except OSError:
+            return False
+
+    with (data_dir / 'smoke.log').open('w+') as output:
+        node = subprocess.Popen(
+            [str(ROOT / 'bin/gocron-node'), '-s', f'127.0.0.1:{nodeport}'],
+            cwd=directory, env=env, stdout=output, stderr=output)
+        web = None
+        try:
+            wait_for(node_ready, 'node startup timed out')
+            web = start_web()
+            # 首页及其依赖的脚本、样式均应由打包后的二进制文件提供。
+            with http.open(base + '/', timeout=10) as response:
+                assets = re.findall(r'(?:src|href)="(/public/[^"]+)"', response.read().decode())
+            for extension in ('.js', '.css'):
+                assert any(asset.endswith(extension) for asset in assets), extension
+            for asset in assets:
+                with http.open(base + asset, timeout=10) as response:
+                    assert response.read(1), asset
+
+            assert api('/install/status') is False
+            admin = dict(db_type='sqlite3', admin_username='tester', admin_password='x',
+                         confirm_admin_password='x')
+            api('/install/store', dict(admin, admin_username='   '), expected=1)
+            # 安装标记丢失时也不应覆盖已有的配置和认证密钥。
+            config_path = data_dir / 'conf/app.ini'
+            config_path.write_text('existing-config')
+            api('/install/store', admin, expected=1)
+            assert config_path.read_text() == 'existing-config'
+            config_path.unlink()
+            # 模拟版本文件无法写入，验证数据表回滚后仍能重新安装。
+            version_path = data_dir / 'conf/.version'
+            version_path.mkdir()
+            api('/install/store', admin, expected=1)
+            assert not config_path.exists() and not (data_dir / 'conf/install.lock').exists()
+            assert api('/install/status') is False
+            version_path.rmdir()
+            api('/install/store', admin)
+            api('/task', expected=401)
+            session = login('tester', 'x')
+            token = session['token']
+            for action in ('disable', 'remove'):
+                api(f"/user/{action}/{session['uid']}", {}, expected=1)
+
+            api('/host/store', dict(name='127.0.0.1', alias='Local smoke node', port=nodeport))
+            hid = api('/host')['data'][0]['id']
             api(f'/host/ping/{hid}')
-            common=dict(level=1,spec='0 0 0 1 1 *',http_method=1,timeout=5,multi=2,retry_times=0,retry_interval=0,notify_status=1,notify_type=1,dependency_status=1)
-            api('/task/store',dict(common,name='Shell smoke',protocol=2,command='printf sqlite-shell-ok',host_id=hid))
-            api('/task/store',dict(common,name='HTTP smoke',protocol=1,command=base+'/api/install/status'))
-            tasks=api('/task')['data']; assert len(tasks)==2
-            for task in tasks: api('/task/run/'+str(task['id']))
-            for _ in range(100):
-                logs=api('/task/log')['data']
-                if len(logs)>=2 and all(l['status']==2 for l in logs): break
-                time.sleep(.1)
-            else: raise AssertionError(('tasks failed',logs))
+            common = dict(level=1, spec='0 0 0 1 1 *', http_method=1, timeout=5, multi=2,
+                          retry_times=0, retry_interval=0, notify_status=1, notify_type=1,
+                          dependency_status=1)
+            shell = dict(common, name='Shell smoke', protocol=2, command='printf sqlite-shell-ok', host_id=hid)
+            for invalid in ('', 'bad', '0', '-1', str(hid + 65536), f'{hid},{hid}'):
+                api('/task/store', dict(shell, host_id=invalid), expected=1)
+            api('/task/store', dict(shell, spec='*/0 * * * * *'), expected=1)
+            assert api('/task')['total'] == 0
+            api('/task/store', shell)
+            api('/task/store', dict(common, name='HTTP smoke', protocol=1, command=base + '/api/install/status'))
+            tasks = api('/task')['data']
+            assert len(tasks) == 2
+            sid = next(task['id'] for task in tasks if task['protocol'] == 2)
+            api(f'/host/remove/{hid}', {}, expected=1)
+            missing = max(task['id'] for task in tasks) + 1
+            for action in ('disable', 'enable', 'remove'):
+                api(f'/task/{action}/{missing}', {}, expected=1)
+            api(f'/task/run/{missing}', expected=1)
+
+            # 禁用账号、只读权限、本人改密以及旧会话失效。
+            api('/user/store', dict(name='reader', password='r', confirm_password='r', is_admin=0, status=0))
+            login('reader', 'r', expected=1)
+            reader = next(user for user in api('/user')['data'] if user['name'] == 'reader')
+            assert reader['status'] == 0 and not reader['email']
+            api(f"/user/enable/{reader['id']}", {})
+            old = login('reader', 'r')['token']
+            assert api('/task', auth=old)['total'] == 2
+            api(f'/task/disable/{sid}', {}, auth=old, expected=403)
+            api(f'/task/run/{sid}', auth=old, expected=403)
+            password = ' ' + '长密码' * 50 + ' '
+            api('/user/editMyPassword', dict(old_password='r', new_password=password,
+                                              confirm_new_password=password), auth=old)
+            api('/task', auth=old, expected=401)
+            login('reader', 'r', expected=1)
+            login('reader', password.strip(), expected=1)
+            new = login('reader', password)['token']
+            api('/task', auth=new)
+            api(f"/user/disable/{reader['id']}", {})
+            api('/task', auth=new, expected=401)
+
+            for task in tasks:
+                api(f"/task/run/{task['id']}")
+
+            def complete():
+                logs = api('/task/log')['data']
+                return logs if len(logs) == 2 and all(log['status'] == 2 for log in logs) else None
+
+            logs = wait_for(complete, 'HTTP or shell execution failed')
             assert any('sqlite-shell-ok' in log['result'] for log in logs)
-            api('/system/webhook/update',dict(url='http://127.0.0.1:1',template='test-template'))
-            assert api('/system/webhook')['template']=='test-template'
-            # Disabled users must not be able to log in; read-only users cannot mutate tasks.
-            api('/user/store',dict(name='reader',password='reader-pass',confirm_password='reader-pass',email='reader@example.test',is_admin=0,status=1))
-            for task in tasks: api('/task/disable/'+str(task['id']),{})
-            stop(web); web=start_web()
+            assert any(log['protocol'] == 1 and json.loads(log['result'])['data'] is True for log in logs)
+
+            # 等到节点实际启动命令再发停止请求，核对日志状态和进程退出。
+            api('/task/store', dict(shell, id=sid, command='echo $$ > started.pid; exec sleep 8', timeout=12))
+            api(f'/task/run/{sid}')
+            marker = data_dir / 'started.pid'
+            wait_for(lambda: marker.exists() and marker.stat().st_size, 'shell did not start')
+            pid = int(marker.read_text())
+            assert not exited(pid)
+            log = api(f'/task/log?task_id={sid}')['data'][0]
+            assert log['status'] == 1
+            api('/task/log/stop', dict(task_id=missing, id=log['id']), expected=1)
+            api('/task/log/stop', dict(task_id=sid, id=log['id']))
+            wait_for(lambda: exited(pid), 'shell still running after stop', timeout=3)
+            wait_for(lambda: api(f'/task/log?task_id={sid}')['data'][0]['status'] == 3,
+                     'cancelled shell missing from logs')
+            api('/task/log/stop', dict(task_id=sid, id=log['id']), expected=1)
+
+            # 不连接外部 SMTP 服务，只验证配置和重启后的密码保留情况。
+            mail = dict(host='smtp.example.test', port=465, user='test@example.com', template='mail')
+            api('/system/mail/update', mail, expected=1)
+            api('/system/mail/update', dict(mail, port=65536, password='smtp-test-only'), expected=1)
+            api('/system/mail/update', dict(mail, password='smtp-test-only'))
+            stored = api('/system/mail')
+            assert stored['password_set'] and 'password' not in stored
+            api('/system/mail/update', dict(mail, template='edited'))
+            api('/system/mail/update', dict(mail, host='changed.example.test'), expected=1)
+            assert api('/system/mail')['template'] == 'edited'
+            api('/system/webhook/update', dict(url='http://127.0.0.1:1', template='test-template'))
+            assert api('/system/webhook')['template'] == 'test-template'
+            for task in tasks:
+                api(f"/task/disable/{task['id']}", {})
+            stop(web)
+            web = start_web()
             assert api('/install/status') is True
-            assert len(api('/task')['data'])==2
-            assert len(api('/task/log')['data'])==2
-            assert api('/system/webhook')['template']=='test-template'
-            db=sqlite3.connect(pathlib.Path(directory)/'data/gocron.db')
-            assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
-            assert db.execute('PRAGMA journal_mode').fetchone()[0]=='wal'
-            db.close()
-            print('PASS: fresh SQLite install, login, host RPC, HTTP/Shell execution, logs, settings, users, disable, restart persistence, SQLite integrity/WAL')
-        except Exception:
-            output.flush(); output.seek(0); print(output.read()[-10000:]); raise
+            saved = api('/task')['data']
+            assert len(saved) == 2 and all(task['status'] == 0 for task in saved)
+            logs = api('/task/log')['data']
+            assert len(logs) == 3 and logs[0]['id'] == log['id'] and logs[0]['status'] == 3
+            assert api('/system/webhook')['template'] == 'test-template'
+            # 由调度器按时间触发一次 HTTP 任务，再停用并确认其不再排程。
+            timed = dict(common, name='Scheduled smoke', protocol=1, spec='@every 1s',
+                         command=base + '/api/install/status')
+            api('/task/store', timed)
+            scheduled = api('/task?name=Scheduled')['data'][0]
+            tid = scheduled['id']
+            assert not scheduled['next_run_time'].startswith('0001')
+            wait_for(lambda: any(item['status'] == 2 for item in api(f'/task/log?task_id={tid}')['data']),
+                     'scheduled HTTP job did not run')
+            api(f'/task/disable/{tid}', {})
+            assert api(f'/task?id={tid}')['data'][0]['next_run_time'].startswith('0001')
+            api(f'/task/remove/{tid}', {})
+            assert api('/task')['total'] == 2
+            db = sqlite3.connect(data_dir / 'data/gocron.db')
+            try:
+                config = db.execute("SELECT value FROM setting WHERE code='mail' AND key='server'").fetchone()
+                assert json.loads(config[0])['password'] == 'smtp-test-only'
+                assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+                assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+            finally:
+                db.close()
         finally:
-            if web: stop(web)
-            stop(node)
+            try:
+                if web:
+                    stop(web)
+            finally:
+                stop(node)
+            output.seek(0)
+            assert 'DATA RACE' not in output.read(), 'Go race detector reported a data race'
+    print('PASS: embedded UI, SQLite install, login and permissions, task validation, HTTP and shell '
+          'execution, scheduled trigger, shell cancellation, logs, settings, restart persistence, SQLite integrity and WAL')

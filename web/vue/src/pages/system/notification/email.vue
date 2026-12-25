@@ -25,7 +25,8 @@
           </el-col>
           <el-col :span="12">
             <el-form-item label="密码" prop="password">
-              <el-input v-model="form.password" type="password"></el-input>
+              <el-input v-model="form.password" type="password" autocomplete="new-password"
+                        :placeholder="passwordSet ? '留空保留原密码' : ''"></el-input>
             </el-form-item>
           </el-col>
         </el-row>
@@ -83,6 +84,7 @@ export default {
   name: 'notification-email',
   data () {
     return {
+      passwordSet: false,
       form: {
         host: '',
         port: 465,
@@ -95,13 +97,10 @@ export default {
           {required: true, message: '请输入邮件服务器地址', trigger: 'blur'}
         ],
         port: [
-          {type: 'number', required: true, message: '请输入有效的端口', trigger: 'blur'}
+          {type: 'integer', min: 1, max: 65535, required: true, message: '端口范围为 1-65535', trigger: 'blur'}
         ],
         user: [
           {required: true, message: '请输入用户email', trigger: 'blur'}
-        ],
-        password: [
-          {required: true, message: '请输入密码', trigger: 'blur'}
         ],
         template: [
           {required: true, message: '请输入通知模板内容', trigger: 'blur'}
@@ -162,7 +161,8 @@ export default {
           this.form.port = data.port
         }
         this.form.user = data.user
-        this.form.password = data.password
+        this.form.password = ''
+        this.passwordSet = data.password_set
         this.form.template = data.template
         this.receivers = data.mail_users
       })

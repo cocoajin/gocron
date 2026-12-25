@@ -2,14 +2,11 @@
   <el-container>
     <el-main>
       <el-form ref="form" :model="form" :rules="formRules" label-width="100px" style="width: 500px;">
-        <el-form-item>
-          <el-input v-model="form.id" type="hidden"></el-input>
-        </el-form-item>
         <el-form-item label="用户名" prop="name">
-          <el-input v-model="form.name"></el-input>
+          <el-input v-model.trim="form.name"></el-input>
         </el-form-item>
         <el-form-item label="邮箱（选填）" prop="email">
-          <el-input v-model="form.email"></el-input>
+          <el-input v-model.trim="form.email"></el-input>
         </el-form-item>
         <template v-if="!form.id">
           <el-form-item label="密码" prop="password">
@@ -79,6 +76,7 @@ export default {
     userService.detail(id, (data) => {
       if (!data) {
         this.$message.error('数据不存在')
+        this.cancel()
         return
       }
       this.form.id = data.id
@@ -98,7 +96,23 @@ export default {
       })
     },
     save () {
-      userService.update(this.form, () => {
+      const form = {...this.form}
+      userService.update(form, () => {
+        if (this.$store.getters.isCurrentUser(form.id)) {
+          if (form.status === 0) {
+            this.$logout()
+            return
+          }
+          this.$store.commit('setUser', {
+            ...this.$store.getters.user,
+            username: form.name,
+            isAdmin: form.is_admin
+          })
+          if (!form.is_admin) {
+            this.$router.replace('/task')
+            return
+          }
+        }
         this.$router.push('/user')
       })
     },

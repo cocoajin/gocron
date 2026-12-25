@@ -4,7 +4,6 @@ package tasklog
 
 import (
 	"github.com/ouqiang/gocron/internal/models"
-	"github.com/ouqiang/gocron/internal/modules/logger"
 	"github.com/ouqiang/gocron/internal/modules/utils"
 	"github.com/ouqiang/gocron/internal/routers/base"
 	"github.com/ouqiang/gocron/internal/service"
@@ -16,11 +15,11 @@ func Index(ctx *macaron.Context) string {
 	queryParams := parseQueryParams(ctx)
 	total, err := logModel.Total(queryParams)
 	if err != nil {
-		logger.Error(err)
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
 	logs, err := logModel.List(queryParams)
 	if err != nil {
-		logger.Error(err)
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
 	jsonResp := utils.JsonResponse{}
 
@@ -46,23 +45,10 @@ func Clear(ctx *macaron.Context) string {
 func Stop(ctx *macaron.Context) string {
 	id := ctx.QueryInt64("id")
 	taskId := ctx.QueryInt("task_id")
-	taskModel := new(models.Task)
-	task, err := taskModel.Detail(taskId)
 	json := utils.JsonResponse{}
-	if err != nil {
-		return json.CommonFailure("获取任务信息失败#"+err.Error(), err)
+	if !service.ServiceTask.Stop(taskId, id) {
+		return json.CommonFailure("任务已结束或不支持手动停止")
 	}
-	if task.Protocol != models.TaskRPC {
-		return json.CommonFailure("仅支持SHELL任务手动停止")
-	}
-	if len(task.Hosts) == 0 {
-		return json.CommonFailure("任务节点列表为空")
-	}
-	for _, host := range task.Hosts {
-		service.ServiceTask.Stop(host.Name, host.Port, id)
-
-	}
-
 	return json.Success("已执行停止操作, 请等待任务退出", nil)
 }
 

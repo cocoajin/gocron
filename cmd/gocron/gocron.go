@@ -4,6 +4,7 @@
 package main
 
 import (
+	"log"
 	"os"
 	"os/signal"
 	"syscall"
@@ -27,6 +28,7 @@ var (
 
 // web服务器默认端口
 const DefaultPort = 5920
+const DefaultHost = "127.0.0.1"
 
 func main() {
 	cliApp := cli.NewApp()
@@ -37,7 +39,7 @@ func main() {
 	cliApp.Flags = append(cliApp.Flags, []cli.Flag{}...)
 	err := cliApp.Run(os.Args)
 	if err != nil {
-		logger.Fatal(err)
+		log.Fatal(err)
 	}
 }
 
@@ -50,7 +52,7 @@ func getCommands() []cli.Command {
 		Flags: []cli.Flag{
 			cli.StringFlag{
 				Name:  "host",
-				Value: "0.0.0.0",
+				Value: DefaultHost,
 				Usage: "bind host",
 			},
 			cli.IntFlag{
@@ -78,7 +80,7 @@ func runWeb(ctx *cli.Context) {
 	initModule()
 	// 捕捉信号,配置热更新等
 	go catchSignal()
-	m := macaron.Classic()
+	m := macaron.New()
 	// 注册路由
 	routers.Register(m)
 	// 注册中间件.
@@ -89,7 +91,7 @@ func runWeb(ctx *cli.Context) {
 }
 
 func initModule() {
-	if !app.Installed {
+	if !app.Installed.Load() {
 		return
 	}
 
@@ -118,7 +120,7 @@ func parsePort(ctx *cli.Context) int {
 	if ctx.IsSet("port") {
 		port = ctx.Int("port")
 	}
-	if port <= 0 || port >= 65535 {
+	if port <= 0 || port > 65535 {
 		port = DefaultPort
 	}
 
@@ -126,11 +128,11 @@ func parsePort(ctx *cli.Context) int {
 }
 
 func parseHost(ctx *cli.Context) string {
-	if ctx.IsSet("host") {
+	if ctx.IsSet("host") && ctx.String("host") != "" {
 		return ctx.String("host")
 	}
 
-	return "0.0.0.0"
+	return DefaultHost
 }
 
 func setEnvironment(ctx *cli.Context) {
@@ -172,7 +174,7 @@ func shutdown() {
 		os.Exit(0)
 	}()
 
-	if !app.Installed {
+	if !app.Installed.Load() {
 		return
 	}
 	logger.Info("应用准备退出")
@@ -196,7 +198,9 @@ func upgradeIfNeed() {
 	logger.Infof("版本升级开始, 当前版本号%d", currentVersionId)
 
 	migration.Upgrade(currentVersionId)
-	app.UpdateVersionFile()
+	if err := app.UpdateVersionFile(); err != nil {
+		logger.Fatal(err)
+	}
 
 	logger.Infof("已升级到最新版本%d", app.VersionId)
 }

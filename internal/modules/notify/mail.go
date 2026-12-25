@@ -1,6 +1,8 @@
 package notify
 
 import (
+	"errors"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +22,6 @@ type Mail struct {
 func (mail *Mail) Send(msg Message) {
 	model := new(models.Setting)
 	mailSetting, err := model.Mail()
-	logger.Debugf("%+v", mailSetting)
 	if err != nil {
 		logger.Error("#mail#从数据库获取mail配置失败", err)
 		return
@@ -41,14 +42,21 @@ func (mail *Mail) Send(msg Message) {
 		logger.Error("#mail#Password为空")
 		return
 	}
-	msg["content"] = parseNotifyTemplate(mailSetting.Template, msg)
 	toUsers := mail.getActiveMailUsers(mailSetting, msg)
-	mail.send(mailSetting, toUsers, msg)
+	if len(toUsers) == 0 {
+		logger.Error("#mail#没有匹配的收件人")
+		return
+	}
+	body, err := renderTemplate(mailSetting.Template, msg, mailHTML)
+	if err != nil {
+		logger.Error("#mail#通知模板渲染失败")
+		return
+	}
+	mail.send(mailSetting, toUsers, body)
 }
 
-func (mail *Mail) send(mailSetting models.Mail, toUsers []string, msg Message) {
-	body := msg["content"].(string)
-	body = strings.Replace(body, "\n", "<br>", -1)
+func (mail *Mail) send(mailSetting models.Mail, toUsers []string, body string) {
+	body = strings.ReplaceAll(body, "\n", "<br>")
 	gomailMessage := gomail.NewMessage()
 	gomailMessage.SetHeader("From", mailSetting.User)
 	gomailMessage.SetHeader("To", toUsers...)
@@ -56,18 +64,22 @@ func (mail *Mail) send(mailSetting models.Mail, toUsers []string, msg Message) {
 	gomailMessage.SetBody("text/html", body)
 	mailer := gomail.NewDialer(mailSetting.Host, mailSetting.Port,
 		mailSetting.User, mailSetting.Password)
-	maxTimes := 3
-	i := 0
-	for i < maxTimes {
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		err := mailer.DialAndSend(gomailMessage)
 		if err == nil {
-			break
+			return
 		}
-		i += 1
-		time.Sleep(2 * time.Second)
-		if i < maxTimes {
-			logger.Errorf("mail#发送消息失败#%s#消息内容-%s", err.Error(), msg["content"])
+		// SMTP 永久性错误不重试，服务器返回的出错正文可能含有敏感信息。
+		var smtpErr *textproto.Error
+		if errors.As(err, &smtpErr) && smtpErr.Code >= 500 {
+			logger.Errorf("mail#发送消息失败#SMTP状态码-%d", smtpErr.Code)
+			return
 		}
+		if attempt == maxAttempts {
+			logger.Errorf("mail#发送消息失败#错误类型-%T#尝试次数-%d", err, attempt)
+			return
+		}
+		time.Sleep(retryDelay)
 	}
 }
 

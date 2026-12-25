@@ -6,7 +6,7 @@
     </el-header>
     <el-main >
       <div id="main-container" v-cloak>
-        <router-view/>
+        <router-view :key="$route.fullPath"/>
       </div>
     </el-main>
     <el-footer>
@@ -29,7 +29,8 @@ export default {
   created () {
     installService.status((data) => {
       if (!data) {
-        this.$router.push('/install')
+        this.$store.commit('logout')
+        this.$router.replace('/install')
       }
     })
   },

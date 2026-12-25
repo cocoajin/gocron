@@ -2,7 +2,7 @@ import httpClient from '../utils/httpClient'
 
 export default {
   list (query, callback) {
-    httpClient.get('/user', {}, callback)
+    httpClient.get('/user', query, callback)
   },
 
   detail (id, callback) {
@@ -14,15 +14,12 @@ export default {
   },
 
   login (username, password, callback) {
-    httpClient.post('/user/login', {username, password}, callback)
+    return httpClient.post('/user/login', {username, password}, callback)
   },
 
-  enable (id, callback) {
-    httpClient.post(`/user/enable/${id}`, {}, callback)
-  },
-
-  disable (id, callback) {
-    httpClient.post(`/user/disable/${id}`, {}, callback)
+  setStatus (id, status, callback) {
+    const action = status === 1 ? 'enable' : 'disable'
+    return httpClient.post(`/user/${action}/${id}`, {}, callback)
   },
 
   remove (id, callback) {

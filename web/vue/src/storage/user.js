@@ -18,7 +18,9 @@ class User {
   }
 
   clear () {
-    localStorage.clear()
+    for (const key of ['token', 'uid', 'username', 'is_admin']) {
+      localStorage.removeItem(key)
+    }
   }
 
   getUid () {

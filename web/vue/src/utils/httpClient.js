@@ -4,7 +4,6 @@ import router from '../router/index'
 import store from '../store/index'
 import Qs from 'qs'
 
-const errorMessage = '加载失败, 请稍后再试'
 // 成功状态码
 const SUCCESS_CODE = 0
 // 认证失败
@@ -18,44 +17,26 @@ axios.defaults.responseType = 'json'
 axios.interceptors.request.use(config => {
   config.headers['Auth-Token'] = store.getters.user.token
   return config
-}, error => {
-  Message.error({
-    message: errorMessage
-  })
-
-  return Promise.reject(error)
-})
-
-axios.interceptors.response.use(data => {
-  return data
-}, error => {
-  Message.error({
-    message: errorMessage
-  })
-
-  return Promise.reject(error)
 })
 
 function handle (promise, next) {
-  promise.then((res) => successCallback(res, next))
+  return promise.then((res) => successCallback(res, next))
     .catch((error) => failureCallback(error))
 }
 
-function checkResponseCode (code, msg) {
-  switch (code) {
-    // 应用未安装
-    case APP_NOT_INSTALL_CODE:
-      router.push('/install')
-      return false
-    // 认证失败
-    case AUTH_ERROR_CODE:
-      router.push('/user/login')
-      return false
+function checkResponseCode (res) {
+  // 旧会话的迟到响应不能覆盖新用户的数据或登录状态
+  if (res.config.headers['Auth-Token'] !== store.getters.user.token) {
+    return false
+  }
+  const {code, message} = res.data
+  if (code === APP_NOT_INSTALL_CODE || code === AUTH_ERROR_CODE) {
+    store.commit('logout')
+    router.replace(code === APP_NOT_INSTALL_CODE ? '/install' : '/user/login')
+    return false
   }
   if (code !== SUCCESS_CODE) {
-    Message.error({
-      message: msg
-    })
+    Message.error({message})
     return false
   }
 
@@ -63,7 +44,7 @@ function checkResponseCode (code, msg) {
 }
 
 function successCallback (res, next) {
-  if (!checkResponseCode(res.data.code, res.data.message)) {
+  if (!checkResponseCode(res)) {
     return
   }
   if (!next) {
@@ -81,7 +62,7 @@ function failureCallback (error) {
 export default {
   get (uri, params, next) {
     const promise = axios.get(uri, {params})
-    handle(promise, next)
+    return handle(promise, next)
   },
 
   batchGet (uriGroup, next) {
@@ -94,10 +75,10 @@ export default {
       requests.push(axios.get(item.uri, {params}))
     }
 
-    axios.all(requests).then(axios.spread(function (...res) {
+    return axios.all(requests).then(axios.spread(function (...res) {
       const result = []
       for (let item of res) {
-        if (!checkResponseCode(item.data.code, item.data.message)) {
+        if (!checkResponseCode(item)) {
           return
         }
         result.push(item.data.data)
@@ -114,6 +95,6 @@ export default {
         }
       }
     })
-    handle(promise, next)
+    return handle(promise, next)
   }
 }

@@ -1,13 +1,11 @@
 package task
 
 import (
+	"net/url"
 	"strconv"
 	"strings"
 
-	"github.com/ouqiang/goutil"
-
 	"github.com/go-macaron/binding"
-	"github.com/jakecoffman/cron"
 	"github.com/ouqiang/gocron/internal/models"
 	"github.com/ouqiang/gocron/internal/modules/logger"
 	"github.com/ouqiang/gocron/internal/modules/utils"
@@ -28,8 +26,8 @@ type TaskForm struct {
 	HttpMethod       models.TaskHTTPMethod `binding:"In(1,2)"`
 	Timeout          int                   `binding:"Range(0,86400)"`
 	Multi            int8                  `binding:"In(1,2)"`
-	RetryTimes       int8
-	RetryInterval    int16
+	RetryTimes       int
+	RetryInterval    int
 	HostId           string
 	Tag              string
 	Remark           string
@@ -55,14 +53,19 @@ func Index(ctx *macaron.Context) string {
 	queryParams := parseQueryParams(ctx)
 	total, err := taskModel.Total(queryParams)
 	if err != nil {
-		logger.Error(err)
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
 	tasks, err := taskModel.List(queryParams)
 	if err != nil {
-		logger.Error(err)
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
-	for i, item := range tasks {
-		tasks[i].NextRunTime = service.ServiceTask.NextRunTime(item)
+	if len(tasks) > 0 {
+		next := service.ServiceTask.NextRunTimes()
+		for i, item := range tasks {
+			if item.Status == models.Enabled && item.Level == models.TaskLevelParent {
+				tasks[i].NextRunTime = next[item.Id]
+			}
+		}
 	}
 	jsonResp := utils.JsonResponse{}
 
@@ -80,38 +83,40 @@ func Detail(ctx *macaron.Context) string {
 	jsonResp := utils.JsonResponse{}
 	if err != nil || task.Id == 0 {
 		logger.Errorf("编辑任务#获取任务详情失败#任务ID-%d", id)
-		return jsonResp.Success(utils.SuccessContent, nil)
+		return jsonResp.CommonFailure("获取任务详情失败")
 	}
 
 	return jsonResp.Success(utils.SuccessContent, task)
 }
 
-// 保存任务  todo 拆分为多个方法
+// 保存任务
 func Store(ctx *macaron.Context, form TaskForm) string {
 	json := utils.JsonResponse{}
-	taskModel := models.Task{}
-	var id = form.Id
-	nameExists, err := taskModel.NameExist(form.Name, form.Id)
-	if err != nil {
-		return json.CommonFailure(utils.FailureContent, err)
-	}
-	if nameExists {
-		return json.CommonFailure("任务名称已存在")
+	taskModel := models.Task{Id: form.Id}
+	form.Name = strings.TrimSpace(form.Name)
+	form.Command = strings.TrimSpace(form.Command)
+	if form.Id < 0 || form.Name == "" || form.Command == "" {
+		return json.CommonFailure("任务参数错误")
 	}
 
-	if form.Protocol == models.TaskRPC && form.HostId == "" {
-		return json.CommonFailure("请选择主机名")
+	var hostIDs []int
+	if form.Protocol == models.TaskRPC {
+		for _, raw := range strings.Split(form.HostId, ",") {
+			hostID, err := strconv.Atoi(strings.TrimSpace(raw))
+			if err != nil || hostID <= 0 {
+				return json.CommonFailure("请选择有效主机")
+			}
+			hostIDs = append(hostIDs, hostID)
+		}
 	}
 
 	taskModel.Name = form.Name
 	taskModel.Protocol = form.Protocol
-	taskModel.Command = strings.TrimSpace(form.Command)
+	taskModel.Command = form.Command
 	taskModel.Timeout = form.Timeout
 	taskModel.Tag = form.Tag
 	taskModel.Remark = form.Remark
 	taskModel.Multi = form.Multi
-	taskModel.RetryTimes = form.RetryTimes
-	taskModel.RetryInterval = form.RetryInterval
 	if taskModel.Multi != 1 {
 		taskModel.Multi = 0
 	}
@@ -128,8 +133,8 @@ func Store(ctx *macaron.Context, form TaskForm) string {
 	}
 	taskModel.HttpMethod = form.HttpMethod
 	if taskModel.Protocol == models.TaskHTTP {
-		command := strings.ToLower(taskModel.Command)
-		if !strings.HasPrefix(command, "http://") && !strings.HasPrefix(command, "https://") {
+		u, err := url.Parse(taskModel.Command)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return json.CommonFailure("请输入正确的URL地址")
 		}
 		if taskModel.Timeout > 300 {
@@ -137,24 +142,23 @@ func Store(ctx *macaron.Context, form TaskForm) string {
 		}
 	}
 
-	if taskModel.RetryTimes > 10 || taskModel.RetryTimes < 0 {
+	if form.RetryTimes > 10 || form.RetryTimes < 0 {
 		return json.CommonFailure("任务重试次数取值0-10")
 	}
 
-	if taskModel.RetryInterval > 3600 || taskModel.RetryInterval < 0 {
+	if form.RetryInterval > 3600 || form.RetryInterval < 0 {
 		return json.CommonFailure("任务重试间隔时间取值0-3600")
 	}
 
+	taskModel.RetryTimes = int8(form.RetryTimes)
+	taskModel.RetryInterval = int16(form.RetryInterval)
 	if taskModel.DependencyStatus != models.TaskDependencyStatusStrong &&
 		taskModel.DependencyStatus != models.TaskDependencyStatusWeak {
 		return json.CommonFailure("请选择依赖关系")
 	}
 
 	if taskModel.Level == models.TaskLevelParent {
-		err = goutil.PanicToError(func() {
-			cron.Parse(form.Spec)
-		})
-		if err != nil {
+		if _, err := service.ParseSchedule(form.Spec); err != nil {
 			return json.CommonFailure("crontab表达式解析失败", err)
 		}
 	} else {
@@ -162,43 +166,23 @@ func Store(ctx *macaron.Context, form TaskForm) string {
 		taskModel.Spec = ""
 	}
 
-	if id > 0 && taskModel.DependencyTaskId != "" {
+	if form.Id > 0 && taskModel.DependencyTaskId != "" {
 		dependencyTaskIds := strings.Split(taskModel.DependencyTaskId, ",")
-		if utils.InStringSlice(dependencyTaskIds, strconv.Itoa(id)) {
+		if utils.InStringSlice(dependencyTaskIds, strconv.Itoa(form.Id)) {
 			return json.CommonFailure("不允许设置当前任务为子任务")
 		}
 	}
 
-	if id == 0 {
-		// 任务添加后开始调度执行
-		taskModel.Status = models.Running
-		id, err = taskModel.Create()
-	} else {
-		_, err = taskModel.UpdateBean(id)
-	}
-
-	if err != nil {
+	base.ScheduleMu.Lock()
+	defer base.ScheduleMu.Unlock()
+	if err := taskModel.SaveWithHosts(hostIDs); err != nil {
+		if err == models.ErrTaskNameExists || err == models.ErrInvalidHosts {
+			return json.CommonFailure(err.Error())
+		}
 		return json.CommonFailure("保存失败", err)
 	}
-
-	taskHostModel := new(models.TaskHost)
-	if form.Protocol == models.TaskRPC {
-		hostIdStrList := strings.Split(form.HostId, ",")
-		hostIds := make([]int, len(hostIdStrList))
-		for i, hostIdStr := range hostIdStrList {
-			hostIds[i], _ = strconv.Atoi(hostIdStr)
-		}
-		err = taskHostModel.Add(id, hostIds)
-	} else {
-		err = taskHostModel.Remove(id)
-	}
-	if err != nil {
-		return json.CommonFailure("保存任务主机失败", err)
-	}
-
-	status, _ := taskModel.GetStatus(id)
-	if status == models.Enabled && taskModel.Level == models.TaskLevelParent {
-		addTaskToTimer(id)
+	if taskModel.Status == models.Enabled && taskModel.Level == models.TaskLevelParent {
+		service.ServiceTask.RemoveAndAdd(taskModel)
 	}
 
 	return json.Success("保存成功", nil)
@@ -209,13 +193,12 @@ func Remove(ctx *macaron.Context) string {
 	id := ctx.ParamsInt(":id")
 	json := utils.JsonResponse{}
 	taskModel := new(models.Task)
-	_, err := taskModel.Delete(id)
+	base.ScheduleMu.Lock()
+	defer base.ScheduleMu.Unlock()
+	err := taskModel.Delete(id)
 	if err != nil {
 		return json.CommonFailure(utils.FailureContent, err)
 	}
-
-	taskHostModel := new(models.TaskHost)
-	taskHostModel.Remove(id)
 
 	service.ServiceTask.Remove(id)
 
@@ -237,13 +220,17 @@ func Run(ctx *macaron.Context) string {
 	id := ctx.ParamsInt(":id")
 	json := utils.JsonResponse{}
 	taskModel := new(models.Task)
+	base.ScheduleMu.Lock()
+	defer base.ScheduleMu.Unlock()
 	task, err := taskModel.Detail(id)
 	if err != nil || task.Id <= 0 {
 		return json.CommonFailure("获取任务详情失败", err)
 	}
 
 	task.Spec = "手动运行"
-	service.ServiceTask.Run(task)
+	if !service.ServiceTask.Run(task) {
+		return json.CommonFailure("任务未能启动")
+	}
 
 	return json.Success("任务已开始运行, 请到任务日志中查看结果", nil)
 }
@@ -253,32 +240,22 @@ func changeStatus(ctx *macaron.Context, status models.Status) string {
 	id := ctx.ParamsInt(":id")
 	json := utils.JsonResponse{}
 	taskModel := new(models.Task)
-	_, err := taskModel.Update(id, models.CommonMap{
-		"status": status,
-	})
+	base.ScheduleMu.Lock()
+	defer base.ScheduleMu.Unlock()
+	task, err := taskModel.Detail(id)
 	if err != nil {
+		return json.CommonFailure("获取任务详情失败", err)
+	}
+	if err := taskModel.SetStatus(id, status); err != nil {
 		return json.CommonFailure(utils.FailureContent, err)
 	}
-
-	if status == models.Enabled {
-		addTaskToTimer(id)
+	task.Status = status
+	if status == models.Enabled && task.Level == models.TaskLevelParent {
+		service.ServiceTask.RemoveAndAdd(task)
 	} else {
 		service.ServiceTask.Remove(id)
 	}
-
 	return json.Success(utils.SuccessContent, nil)
-}
-
-// 添加任务到定时器
-func addTaskToTimer(id int) {
-	taskModel := new(models.Task)
-	task, err := taskModel.Detail(id)
-	if err != nil {
-		logger.Error(err)
-		return
-	}
-
-	service.ServiceTask.RemoveAndAdd(task)
 }
 
 // 解析查询参数

@@ -10,6 +10,10 @@ app.use(ElementPlus, { locale: zhCn, size: 'default' })
 app.use(router)
 app.use(store)
 app.directive('focus', { mounted: el => el.focus() })
+app.config.globalProperties.$logout = function () {
+  store.commit('logout')
+  router.replace('/user/login')
+}
 app.config.globalProperties.$appConfirm = function (callback) {
  this.$confirm('确定执行此操作?', '提示', { confirmButtonText: '确定', cancelButtonText: '取消', type: 'warning' })
  .then(() => callback()).catch(() => {})

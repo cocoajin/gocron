@@ -15,6 +15,10 @@ export default {
   },
 
   detail (id, callback) {
+    if (!id) {
+      httpClient.get('/host/all', {}, hosts => callback(null, hosts))
+      return
+    }
     httpClient.batchGet([
       {
         uri: `/task/${id}`
@@ -33,12 +37,9 @@ export default {
     httpClient.post(`/task/remove/${id}`, {}, callback)
   },
 
-  enable (id, callback) {
-    httpClient.post(`/task/enable/${id}`, {}, callback)
-  },
-
-  disable (id, callback) {
-    httpClient.post(`/task/disable/${id}`, {}, callback)
+  setStatus (id, status, callback) {
+    const action = status === 1 ? 'enable' : 'disable'
+    return httpClient.post(`/task/${action}/${id}`, {}, callback)
   },
 
   run (id, callback) {

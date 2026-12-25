@@ -1,13 +1,12 @@
 package app
 
 import (
+	"log"
 	"os"
 	"path/filepath"
-
-	"fmt"
-	"io/ioutil"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ouqiang/gocron/internal/modules/logger"
 	"github.com/ouqiang/gocron/internal/modules/setting"
@@ -25,7 +24,7 @@ var (
 	// AppConfig 配置文件
 	AppConfig string // 应用配置文件
 	// Installed 应用是否已安装
-	Installed bool // 应用是否安装过
+	Installed atomic.Bool
 	// Setting 应用配置
 	Setting *setting.Setting // 应用配置
 	// VersionId 版本号
@@ -36,16 +35,15 @@ var (
 
 // InitEnv 初始化
 func InitEnv(versionString string) {
-	logger.InitLogger()
 	var err error
 	AppDir, err = goutil.WorkDir()
 	if err != nil {
-		logger.Fatal(err)
+		log.Fatal(err)
 	}
 	if dataDir := os.Getenv("GOCRON_DATA_DIR"); dataDir != "" {
 		AppDir, err = filepath.Abs(dataDir)
 		if err != nil {
-			logger.Fatal(err)
+			log.Fatal(err)
 		}
 	}
 	ConfDir = filepath.Join(AppDir, "/conf")
@@ -53,40 +51,37 @@ func InitEnv(versionString string) {
 	AppConfig = filepath.Join(ConfDir, "/app.ini")
 	VersionFile = filepath.Join(ConfDir, "/.version")
 	createDirIfNotExists(ConfDir, LogDir)
-	Installed = IsInstalled()
+	logger.InitFileLogger(filepath.Join(LogDir, "cron.log"))
+	Installed.Store(IsInstalled())
 	VersionId = ToNumberVersion(versionString)
 }
 
 // IsInstalled 判断应用是否已安装
 func IsInstalled() bool {
-	_, err := os.Stat(filepath.Join(ConfDir, "/install.lock"))
-	if os.IsNotExist(err) {
-		return false
-	}
-
-	return true
+	_, err := os.Stat(filepath.Join(ConfDir, "install.lock"))
+	return !os.IsNotExist(err)
 }
 
 // CreateInstallLock 创建安装锁文件
 func CreateInstallLock() error {
-	err := os.WriteFile(filepath.Join(ConfDir, "install.lock"), []byte("installed\n"), 0600)
+	path := filepath.Join(ConfDir, "install.lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		logger.Error("创建安装锁文件conf/install.lock失败")
+		return err
 	}
-
+	_, err = file.WriteString("installed\n")
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(path)
+	}
 	return err
 }
 
 // UpdateVersionFile 更新应用版本号文件
-func UpdateVersionFile() {
-	err := ioutil.WriteFile(VersionFile,
-		[]byte(strconv.Itoa(VersionId)),
-		0644,
-	)
-
-	if err != nil {
-		logger.Fatal(err)
-	}
+func UpdateVersionFile() error {
+	return os.WriteFile(VersionFile, []byte(strconv.Itoa(VersionId)), 0644)
 }
 
 // GetCurrentVersionId 获取应用当前版本号, 从版本号文件中读取
@@ -95,7 +90,7 @@ func GetCurrentVersionId() int {
 		return 0
 	}
 
-	bytes, err := ioutil.ReadFile(VersionFile)
+	bytes, err := os.ReadFile(VersionFile)
 	if err != nil {
 		logger.Fatal(err)
 	}
@@ -132,7 +127,7 @@ func createDirIfNotExists(path ...string) {
 		}
 		err := os.MkdirAll(value, 0700)
 		if err != nil {
-			logger.Fatal(fmt.Sprintf("创建目录失败:%s", err.Error()))
+			log.Fatalf("创建目录失败:%s", err)
 		}
 	}
 }

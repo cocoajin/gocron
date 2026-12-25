@@ -13,11 +13,10 @@
         background
         layout="prev, pager, next, sizes, total"
         :total="userTotal"
-        :page-size="20"
-        @size-change="changePageSize"
-        @current-change="changePage"
-        @prev-click="changePage"
-        @next-click="changePage">
+        :current-page="searchParams.page"
+        :page-size="searchParams.page_size"
+        @update:current-page="changePage"
+        @update:page-size="changePageSize">
       </el-pagination>
       <el-table
         :data="users"
@@ -45,16 +44,17 @@
           label="状态">
           <template #default="scope">
             <el-switch
-              v-model="scope.row.status"
+              :model-value="scope.row.status"
               :active-value="1"
-              :inactive-vlaue="0"
-              active-color="#13ce66"
-              @change="changeStatus(scope.row)"
-              inactive-color="#ff4949">
+              :inactive-value="0"
+              :disabled="!isAdmin"
+              :loading="scope.row.updating"
+              style="--el-switch-on-color: #13ce66; --el-switch-off-color: #ff4949"
+              @change="changeStatus(scope.row, $event)">
             </el-switch>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="300" v-if="this.isAdmin">
+        <el-table-column label="操作" width="300" v-if="isAdmin">
           <template #default="scope">
             <el-row>
               <el-button type="primary" @click="toEdit(scope.row)">编辑</el-button>
@@ -88,11 +88,17 @@ export default {
     this.search()
   },
   methods: {
-    changeStatus (item) {
-      if (item.status) {
-        userService.enable(item.id)
-      } else {
-        userService.disable(item.id)
+    async changeStatus (item, status) {
+      item.updating = true
+      try {
+        await userService.setStatus(item.id, status, () => {
+          item.status = status
+          if (status === 0 && this.$store.getters.isCurrentUser(item.id)) {
+            this.$logout()
+          }
+        })
+      } finally {
+        item.updating = false
       }
     },
     formatRole (row, col) {
@@ -107,7 +113,7 @@ export default {
     },
     changePageSize (pageSize) {
       this.searchParams.page_size = pageSize
-      this.search()
+      this.changePage(1)
     },
     search (callback = null) {
       userService.list(this.searchParams, (data) => {
@@ -121,6 +127,10 @@ export default {
     remove (item) {
       this.$appConfirm(() => {
         userService.remove(item.id, () => {
+          if (this.$store.getters.isCurrentUser(item.id)) {
+            this.$logout()
+            return
+          }
           this.refresh()
         })
       })

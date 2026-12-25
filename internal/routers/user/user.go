@@ -1,6 +1,8 @@
 package user
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
 	"strings"
 	"time"
@@ -23,8 +25,8 @@ type UserForm struct {
 	Password        string // 密码
 	ConfirmPassword string // 确认密码
 	Email           string `binding:"MaxSize(50)"` // 邮箱
-	IsAdmin         int8   // 是否是管理员 1:管理员 0:普通用户
-	Status          models.Status
+	IsAdmin         int    // 是否是管理员 1:管理员 0:普通用户
+	Status          int
 }
 
 // Index 用户列表页
@@ -33,11 +35,11 @@ func Index(ctx *macaron.Context) string {
 	userModel := new(models.User)
 	users, err := userModel.List(queryParams)
 	if err != nil {
-		logger.Error(err)
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
 	total, err := userModel.Total()
 	if err != nil {
-		logger.Error(err)
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
 
 	jsonResp := utils.JsonResponse{}
@@ -62,7 +64,7 @@ func Detail(ctx *macaron.Context) string {
 	id := ctx.ParamsInt(":id")
 	err := userModel.Find(id)
 	if err != nil {
-		logger.Error(err)
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
 	jsonResp := utils.JsonResponse{}
 	if userModel.Id == 0 {
@@ -72,11 +74,17 @@ func Detail(ctx *macaron.Context) string {
 	return jsonResp.Success(utils.SuccessContent, userModel)
 }
 
-// 保存任务
+// 保存用户
 func Store(ctx *macaron.Context, form UserForm) string {
 	form.Name = strings.TrimSpace(form.Name)
 	form.Email = strings.TrimSpace(form.Email)
 	json := utils.JsonResponse{}
+	if form.Name == "" {
+		return json.CommonFailure("请输入用户名")
+	}
+	if form.IsAdmin != 0 && form.IsAdmin != 1 || form.Status != 0 && form.Status != 1 {
+		return json.CommonFailure("用户角色或状态无效")
+	}
 	userModel := models.User{}
 	nameExists, err := userModel.UsernameExists(form.Name, form.Id)
 	if err != nil {
@@ -104,14 +112,16 @@ func Store(ctx *macaron.Context, form UserForm) string {
 		if form.Password != form.ConfirmPassword {
 			return json.CommonFailure("两次密码输入不一致")
 		}
-	}
-	userModel.Name = form.Name
-	userModel.Email = form.Email
-	userModel.Password = form.Password
-	userModel.IsAdmin = form.IsAdmin
-	userModel.Status = form.Status
+		// 兼容未提交状态的旧表单，同时保留显式禁用的选择。
+		if ctx.Req.Form != nil && !ctx.Req.Form.Has("status") {
+			form.Status = int(models.Enabled)
+		}
+		userModel.Name = form.Name
+		userModel.Email = form.Email
+		userModel.Password = form.Password
+		userModel.IsAdmin = int8(form.IsAdmin)
+		userModel.Status = models.Status(form.Status)
 
-	if form.Id == 0 {
 		_, err = userModel.Create()
 		if err != nil {
 			return json.CommonFailure("添加失败", err)
@@ -124,11 +134,19 @@ func Store(ctx *macaron.Context, form UserForm) string {
 			"is_admin": form.IsAdmin,
 		})
 		if err != nil {
-			return json.CommonFailure("修改失败", err)
+			return userChangeFailure(err)
 		}
 	}
 
 	return json.Success("保存成功", nil)
+}
+
+func userChangeFailure(err error) string {
+	json := utils.JsonResponse{}
+	if errors.Is(err, models.ErrLastAdmin) || errors.Is(err, models.ErrUserNotFound) {
+		return json.CommonFailure(err.Error())
+	}
+	return json.CommonFailure(utils.FailureContent, err)
 }
 
 // 删除用户
@@ -139,7 +157,7 @@ func Remove(ctx *macaron.Context) string {
 	userModel := new(models.User)
 	_, err := userModel.Delete(id)
 	if err != nil {
-		return json.CommonFailure(utils.FailureContent, err)
+		return userChangeFailure(err)
 	}
 
 	return json.Success(utils.SuccessContent, nil)
@@ -155,7 +173,7 @@ func Disable(ctx *macaron.Context) string {
 	return changeStatus(ctx, models.Disabled)
 }
 
-// 改变任务状态
+// 改变用户状态
 func changeStatus(ctx *macaron.Context, status models.Status) string {
 	id := ctx.ParamsInt(":id")
 	json := utils.JsonResponse{}
@@ -164,7 +182,7 @@ func changeStatus(ctx *macaron.Context, status models.Status) string {
 		"status": status,
 	})
 	if err != nil {
-		return json.CommonFailure(utils.FailureContent, err)
+		return userChangeFailure(err)
 	}
 
 	return json.Success(utils.SuccessContent, nil)
@@ -183,8 +201,8 @@ func UpdatePassword(ctx *macaron.Context) string {
 		return json.CommonFailure("两次输入密码不一致")
 	}
 	userModel := new(models.User)
-	_, err := userModel.UpdatePassword(id, newPassword)
-	if err != nil {
+	n, err := userModel.UpdatePassword(id, newPassword)
+	if err != nil || n != 1 {
 		return json.CommonFailure("修改失败")
 	}
 
@@ -207,11 +225,11 @@ func UpdateMyPassword(ctx *macaron.Context) string {
 		return json.CommonFailure("原密码与新密码不能相同")
 	}
 	userModel := new(models.User)
-	if !userModel.Match(Username(ctx), oldPassword) {
+	if !userModel.Match(Username(ctx), oldPassword) || userModel.Id != Uid(ctx) {
 		return json.CommonFailure("原密码输入错误")
 	}
-	_, err := userModel.UpdatePassword(Uid(ctx), newPassword)
-	if err != nil {
+	n, err := userModel.UpdateOwnPassword(newPassword)
+	if err != nil || n != 1 {
 		return json.CommonFailure("修改失败")
 	}
 
@@ -290,24 +308,41 @@ func IsAdmin(ctx *macaron.Context) bool {
 		return false
 	}
 	if v, ok := isAdmin.(int); ok {
-		return v > 0
+		return v == 1
 	} else {
 		return false
 	}
 }
 
+type sessionClaims struct {
+	jwt.RegisteredClaims
+	UID        int    `json:"uid"`
+	Username   string `json:"username"`
+	IsAdmin    int8   `json:"is_admin"`
+	Credential []byte `json:"credential"`
+}
+
+// 将会话绑定到本次密码设置，令牌中不存放密码哈希。
+func credentialTag(user *models.User) []byte {
+	mac := hmac.New(sha256.New, []byte(app.Setting.AuthSecret))
+	mac.Write([]byte("gocron/session/" + user.Password))
+	return mac.Sum(nil)
+}
+
 // 生成jwt
 func generateToken(user *models.User) (string, error) {
-	token := jwt.New(jwt.SigningMethodHS256)
-	claims := make(jwt.MapClaims)
-	claims["exp"] = time.Now().Add(tokenDuration).Unix()
-	claims["uid"] = user.Id
-	claims["iat"] = time.Now().Unix()
-	claims["iss"] = "gocron"
-	claims["username"] = user.Name
-	claims["is_admin"] = user.IsAdmin
-	token.Claims = claims
-
+	now := time.Now()
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(now.Add(tokenDuration)),
+			IssuedAt:  jwt.NewNumericDate(now),
+			Issuer:    "gocron",
+		},
+		UID:        user.Id,
+		Username:   user.Name,
+		IsAdmin:    user.IsAdmin,
+		Credential: credentialTag(user),
+	})
 	return token.SignedString([]byte(app.Setting.AuthSecret))
 }
 
@@ -317,28 +352,27 @@ func RestoreToken(ctx *macaron.Context) error {
 	if authToken == "" {
 		return nil
 	}
-	token, err := jwt.Parse(authToken, func(*jwt.Token) (interface{}, error) {
+	claims := new(sessionClaims)
+	token, err := jwt.ParseWithClaims(authToken, claims, func(*jwt.Token) (interface{}, error) {
 		return []byte(app.Setting.AuthSecret), nil
 	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("gocron"), jwt.WithExpirationRequired())
 	if err != nil {
 		return err
 	}
 
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok || !token.Valid {
+	if !token.Valid || claims.UID <= 0 {
 		return errors.New("invalid claims")
 	}
-	uid, ok := claims["uid"].(float64)
-	if !ok || uid <= 0 {
-		return errors.New("invalid uid")
-	}
-	// Refresh status and privileges so disabled/deleted users cannot keep using a token.
+	// 以数据库中的账号状态、名称和权限为准。
 	current := new(models.User)
-	if err := current.Find(int(uid)); err != nil {
+	if err := current.Find(claims.UID); err != nil {
 		return err
 	}
 	if current.Id == 0 || current.Status != models.Enabled {
 		return errors.New("account disabled")
+	}
+	if !hmac.Equal(claims.Credential, credentialTag(current)) {
+		return errors.New("session expired")
 	}
 	ctx.Data["uid"] = current.Id
 	ctx.Data["username"] = current.Name

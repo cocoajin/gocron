@@ -29,7 +29,7 @@ func main() {
 	var enableTLS bool
 	var logLevel string
 	flag.BoolVar(&allowRoot, "allow-root", false, "./gocron-node -allow-root")
-	flag.StringVar(&serverAddr, "s", "0.0.0.0:5921", "./gocron-node -s ip:port")
+	flag.StringVar(&serverAddr, "s", "127.0.0.1:5921", "./gocron-node -s ip:port")
 	flag.BoolVar(&version, "v", false, "./gocron-node -v")
 	flag.BoolVar(&enableTLS, "enable-tls", false, "./gocron-node -enable-tls")
 	flag.StringVar(&CAFile, "ca-file", "", "./gocron-node -ca-file path")

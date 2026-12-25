@@ -1,62 +1,46 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
-
-	"google.golang.org/grpc/status"
 
 	"github.com/ouqiang/gocron/internal/modules/logger"
 	"github.com/ouqiang/gocron/internal/modules/rpc/grpcpool"
 	pb "github.com/ouqiang/gocron/internal/modules/rpc/proto"
-	"golang.org/x/net/context"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
-var (
-	taskMap sync.Map
-)
-
-var (
-	errUnavailable = errors.New("无法连接远程服务器")
-)
-
-func generateTaskUniqueKey(ip string, port int, id int64) string {
-	return fmt.Sprintf("%s:%d:%d", ip, port, id)
-}
-
-func Stop(ip string, port int, id int64) {
-	key := generateTaskUniqueKey(ip, port, id)
-	cancel, ok := taskMap.Load(key)
-	if !ok {
-		return
-	}
-	cancel.(context.CancelFunc)()
-}
+var errUnavailable = errors.New("无法连接远程服务器")
 
 func Exec(ip string, port int, taskReq *pb.TaskRequest) (string, error) {
+	return ExecContext(context.Background(), ip, port, taskReq)
+}
+
+func ExecContext(parent context.Context, ip string, port int, taskReq *pb.TaskRequest) (output string, err error) {
 	defer func() {
-		if err := recover(); err != nil {
-			logger.Error("panic#rpc/client.go:Exec#", err)
+		if e := recover(); e != nil {
+			logger.Error("panic#rpc/client.go:Exec#", e)
+			err = errors.New("RPC 任务执行异常")
 		}
 	}()
+	if err := parent.Err(); err != nil {
+		return "", err
+	}
 	addr := fmt.Sprintf("%s:%d", ip, port)
 	c, err := grpcpool.Pool.Get(addr)
 	if err != nil {
 		return "", err
 	}
-	if taskReq.Timeout <= 0 || taskReq.Timeout > 86400 {
-		taskReq.Timeout = 86400
+	// 多台主机会共享同一请求，超时上限只在本地计算。
+	timeout := taskReq.Timeout
+	if timeout <= 0 || timeout > 86400 {
+		timeout = 86400
 	}
-	timeout := time.Duration(taskReq.Timeout) * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Second)
 	defer cancel()
-
-	taskUniqueKey := generateTaskUniqueKey(ip, port, taskReq.Id)
-	taskMap.Store(taskUniqueKey, cancel)
-	defer taskMap.Delete(taskUniqueKey)
 
 	resp, err := c.Run(ctx, taskReq)
 	if err != nil {

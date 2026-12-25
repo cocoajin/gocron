@@ -10,6 +10,9 @@ export default createStore({
     user (state) {
       return state.user
     },
+    isCurrentUser (state) {
+      return id => Boolean(id) && String(id) === String(state.user.uid)
+    },
     login (state) {
       return state.user.token !== ''
     }

@@ -16,14 +16,16 @@ func (migration *Migration) Install(dbName string) error {
 	return migration.InstallAdmin(nil)
 }
 
-// InstallAdmin creates schema, defaults and administrator in one transaction.
+// 建表、初始配置和管理员写入使用同一个事务。
 func (migration *Migration) InstallAdmin(admin *User) error {
-	session := Db.NewSession()
-	defer session.Close()
-	if err := session.Begin(); err != nil {
-		return err
-	}
-	defer session.Rollback()
+	_, err := Db.Transaction(func(session *xorm.Session) (any, error) {
+		return nil, migration.InstallInSession(session, admin)
+	})
+	return err
+}
+
+// 安装入口在提交之前还需检查配置文件及安装标记是否能写入。
+func (migration *Migration) InstallInSession(session *xorm.Session, admin *User) error {
 	tables := []interface{}{&User{}, &Task{}, &TaskLog{}, &Host{}, &Setting{}, &LoginLog{}, &TaskHost{}}
 	for _, table := range tables {
 		exists, err := session.IsTableExist(table)
@@ -66,7 +68,7 @@ func (migration *Migration) InstallAdmin(admin *User) error {
 	if _, err := session.Exec("CREATE UNIQUE INDEX IF NOT EXISTS " + Db.Quote(TablePrefix+"user_email_nonempty") + " ON " + Db.Quote(TablePrefix+"user") + " (email) WHERE email <> ''"); err != nil {
 		return err
 	}
-	return session.Commit()
+	return nil
 }
 
 // 迭代升级数据库, 新建表、新增字段等
@@ -155,7 +157,7 @@ func (migration *Migration) upgradeFor110(session *xorm.Session) error {
 			return err
 		}
 		taskHostModel.TaskId = taskId
-		taskHostModel.HostId = int16(hostId)
+		taskHostModel.HostId = hostId
 		_, err = session.Insert(taskHostModel)
 		if err != nil {
 			return err
@@ -200,20 +202,12 @@ func (migration *Migration) upgradeFor130(session *xorm.Session) error {
 func (migration *Migration) upgradeFor140(session *xorm.Session) error {
 	logger.Info("开始升级到v1.4")
 
-	tableName := TablePrefix + "task"
-	// task表增加字段
-	// retry_interval 重试间隔时间(秒)
-	// http_method    http请求方法
-	sql := fmt.Sprintf(
-		"ALTER TABLE %s ADD COLUMN retry_interval SMALLINT NOT NULL DEFAULT 0,ADD COLUMN http_method TINYINT NOT NULL DEFAULT 1", tableName)
-	_, err := session.Exec(sql)
-
-	if err != nil {
+	table := Db.Quote(TablePrefix + "task")
+	// SQLite 每个 ALTER TABLE 语句只能增加一列。
+	if _, err := session.Exec("ALTER TABLE " + table + " ADD COLUMN retry_interval SMALLINT NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
-
-	logger.Info("已升级到v1.4\n")
-
+	_, err := session.Exec("ALTER TABLE " + table + " ADD COLUMN http_method TINYINT NOT NULL DEFAULT 1")
 	return err
 }
 
@@ -234,7 +228,7 @@ func (m *Migration) upgradeFor150(session *xorm.Session) error {
 	settingModel.Code = MailCode
 	settingModel.Key = MailTemplateKey
 	settingModel.Value = emailTemplate
-	_, err = Db.Insert(settingModel)
+	_, err = session.Insert(settingModel)
 	if err != nil {
 		return err
 	}
@@ -242,7 +236,7 @@ func (m *Migration) upgradeFor150(session *xorm.Session) error {
 	settingModel.Code = SlackCode
 	settingModel.Key = SlackTemplateKey
 	settingModel.Value = slackTemplate
-	_, err = Db.Insert(settingModel)
+	_, err = session.Insert(settingModel)
 	if err != nil {
 		return err
 	}
@@ -251,7 +245,7 @@ func (m *Migration) upgradeFor150(session *xorm.Session) error {
 	settingModel.Code = WebhookCode
 	settingModel.Key = WebhookUrlKey
 	settingModel.Value = ""
-	_, err = Db.Insert(settingModel)
+	_, err = session.Insert(settingModel)
 	if err != nil {
 		return err
 	}
@@ -260,7 +254,7 @@ func (m *Migration) upgradeFor150(session *xorm.Session) error {
 	settingModel.Code = WebhookCode
 	settingModel.Key = WebhookTemplateKey
 	settingModel.Value = webhookTemplate
-	_, err = Db.Insert(settingModel)
+	_, err = session.Insert(settingModel)
 	if err != nil {
 		return err
 	}
@@ -272,8 +266,14 @@ func (m *Migration) upgradeFor150(session *xorm.Session) error {
 
 // UpgradeSQLiteAccounts preserves existing users while allowing empty email fields.
 func UpgradeSQLiteAccounts() error {
+	session := Db.NewSession()
+	defer session.Close()
+	if err := session.Begin(); err != nil {
+		return err
+	}
+	defer session.Rollback()
 	table := TablePrefix + "user"
-	indexes, err := Db.Query("PRAGMA index_list(" + Db.Quote(table) + ")")
+	indexes, err := session.Query("PRAGMA index_list(" + Db.Quote(table) + ")")
 	if err != nil {
 		return err
 	}
@@ -282,16 +282,19 @@ func UpgradeSQLiteAccounts() error {
 		if string(index["unique"]) != "1" || name == TablePrefix+"user_email_nonempty" {
 			continue
 		}
-		columns, err := Db.Query("PRAGMA index_info(" + Db.Quote(name) + ")")
+		columns, err := session.Query("PRAGMA index_info(" + Db.Quote(name) + ")")
 		if err != nil {
 			return err
 		}
 		if len(columns) == 1 && string(columns[0]["name"]) == "email" {
-			if _, err = Db.Exec("DROP INDEX " + Db.Quote(name)); err != nil {
+			if _, err = session.Exec("DROP INDEX " + Db.Quote(name)); err != nil {
 				return err
 			}
 		}
 	}
-	_, err = Db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS " + Db.Quote(TablePrefix+"user_email_nonempty") + " ON " + Db.Quote(table) + " (email) WHERE email <> ''")
-	return err
+	_, err = session.Exec("CREATE UNIQUE INDEX IF NOT EXISTS " + Db.Quote(TablePrefix+"user_email_nonempty") + " ON " + Db.Quote(table) + " (email) WHERE email <> ''")
+	if err != nil {
+		return err
+	}
+	return session.Commit()
 }

@@ -1,2 +1,14 @@
 .git
+bin
+dist
 web/vue/node_modules
+web/vue/dist
+web/public
+**/data
+**/conf
+**/log
+**/*.db
+**/*.db-*
+**/*.key
+**/*.pem
+**/.env*

@@ -1,11 +1,14 @@
 package models
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 
+	"github.com/ouqiang/gocron/internal/modules/logger"
 	"github.com/ouqiang/gocron/internal/modules/setting"
 )
 
@@ -40,14 +43,7 @@ func TestSQLiteLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	task := &Task{Name: "sqlite test", Spec: "0 * * * * *", Command: "echo ok", Protocol: TaskRPC, Level: TaskLevelParent}
-	if _, err := task.Create(); err != nil {
-		t.Fatal(err)
-	}
-	th := new(TaskHost)
-	if err := th.Add(task.Id, []int{int(h.Id)}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := task.Enable(task.Id); err != nil {
+	if err := task.SaveWithHosts([]int{h.Id}); err != nil {
 		t.Fatal(err)
 	}
 	list, err := task.ActiveList(1, 20)
@@ -57,11 +53,13 @@ func TestSQLiteLifecycle(t *testing.T) {
 	if total, err := task.Total(CommonMap{}); err != nil || total != 1 {
 		t.Fatalf("total %d %v", total, err)
 	}
-	if err := th.Add(task.Id, nil); err != nil {
+	task.Protocol = TaskHTTP
+	task.Command = "http://localhost"
+	if err := task.SaveWithHosts(nil); err != nil {
 		t.Fatal(err)
 	}
-	if hosts, err := th.GetHostIdsByTaskId(task.Id); err != nil || len(hosts) != 0 {
-		t.Fatalf("empty hosts: %v %v", hosts, err)
+	if saved, err := task.Detail(task.Id); err != nil || len(saved.Hosts) != 0 {
+		t.Fatalf("empty hosts: %v %v", saved.Hosts, err)
 	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 40)
@@ -103,7 +101,7 @@ func TestSQLiteLifecycle(t *testing.T) {
 			t.Fatalf("bad log %+v", l)
 		}
 	}
-	if _, err := task.Delete(task.Id); err != nil {
+	if err := task.Delete(task.Id); err != nil {
 		t.Fatal(err)
 	}
 	if list, err := task.List(CommonMap{}); err != nil || len(list) != 0 {
@@ -127,5 +125,70 @@ func TestSQLiteInstallRollback(t *testing.T) {
 		if err != nil || exists {
 			t.Fatalf("partially created schema survived: %T %v", bean, err)
 		}
+	}
+}
+
+func TestMissingDatabaseNotRecreated(t *testing.T) {
+	s := &setting.Setting{}
+	s.Db.Engine = "sqlite3"
+	s.Db.Database = filepath.Join(t.TempDir(), "missing.db")
+	if db, err := openSQLite(s, false); err == nil {
+		db.Close()
+		t.Fatal("opened missing database")
+	}
+	if _, err := os.Stat(s.Db.Database); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected file: %v", err)
+	}
+}
+
+func TestSQLiteUpgrade(t *testing.T) {
+	openTestDB(t)
+	logger.InitFileLogger(filepath.Join(t.TempDir(), "migration.log"))
+	if err := Db.Sync(new(Setting)); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		"CREATE TABLE task (id INTEGER PRIMARY KEY)",
+		"INSERT INTO task VALUES (1)",
+		"CREATE TABLE user (id INTEGER PRIMARY KEY, email TEXT NOT NULL)",
+		"CREATE UNIQUE INDEX old_email ON user(email)",
+		"INSERT INTO user VALUES (1, 'owner@example.test')",
+	} {
+		if _, err := Db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := UpgradeSQLiteAccounts(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Db.Exec("INSERT INTO user VALUES (2, ''), (3, '')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Db.Exec("INSERT INTO user VALUES (4, 'owner@example.test')"); err == nil {
+		t.Fatal("allowed duplicate non-empty emails")
+	}
+	m := new(Migration)
+	session := Db.NewSession()
+	defer session.Close()
+	if err := session.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.upgradeFor140(session); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.upgradeFor150(session); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := Db.QueryString("SELECT retry_interval, http_method, notify_keyword FROM task")
+	if err != nil || len(rows) != 1 || rows[0]["retry_interval"] != "0" || rows[0]["http_method"] != "1" || rows[0]["notify_keyword"] != "" {
+		t.Fatalf("upgraded task: %v %v", rows, err)
+	}
+	if count, err := Db.Count(new(Setting)); err != nil || count != 4 {
+		t.Fatalf("notification settings: %d %v", count, err)
 	}
 }

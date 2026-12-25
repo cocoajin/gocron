@@ -26,11 +26,11 @@ func Index(ctx *macaron.Context) string {
 	queryParams := parseQueryParams(ctx)
 	total, err := hostModel.Total(queryParams)
 	if err != nil {
-		logger.Error(err)
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
 	hosts, err := hostModel.List(queryParams)
 	if err != nil {
-		logger.Error(err)
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
 
 	jsonResp := utils.JsonResponse{}
@@ -47,7 +47,7 @@ func All(ctx *macaron.Context) string {
 	hostModel.PageSize = -1
 	hosts, err := hostModel.List(models.CommonMap{})
 	if err != nil {
-		logger.Error(err)
+		return new(utils.JsonResponse).CommonFailure(utils.FailureContent, err)
 	}
 
 	jsonResp := utils.JsonResponse{}
@@ -63,14 +63,14 @@ func Detail(ctx *macaron.Context) string {
 	jsonResp := utils.JsonResponse{}
 	if err != nil || hostModel.Id == 0 {
 		logger.Errorf("获取主机详情失败#主机id-%d", id)
-		return jsonResp.Success(utils.SuccessContent, nil)
+		return jsonResp.CommonFailure("主机不存在")
 	}
 
 	return jsonResp.Success(utils.SuccessContent, hostModel)
 }
 
 type HostForm struct {
-	Id     int16
+	Id     int
 	Name   string `binding:"Required;MaxSize(64)"`
 	Alias  string `binding:"Required;MaxSize(32)"`
 	Port   int    `binding:"Required;Range(1,65535)"`
@@ -92,6 +92,13 @@ func Store(ctx *macaron.Context, form HostForm) string {
 	json := utils.JsonResponse{}
 	hostModel := new(models.Host)
 	id := form.Id
+	form.Name = strings.TrimSpace(form.Name)
+	form.Alias = strings.TrimSpace(form.Alias)
+	if id < 0 || form.Name == "" || form.Alias == "" {
+		return json.CommonFailure("参数错误")
+	}
+	base.ScheduleMu.Lock()
+	defer base.ScheduleMu.Unlock()
 	nameExist, err := hostModel.NameExists(form.Name, form.Id)
 	if err != nil {
 		return json.CommonFailure("操作失败", err)
@@ -100,28 +107,24 @@ func Store(ctx *macaron.Context, form HostForm) string {
 		return json.CommonFailure("主机名已存在")
 	}
 
-	hostModel.Name = strings.TrimSpace(form.Name)
-	hostModel.Alias = strings.TrimSpace(form.Alias)
+	hostModel.Name = form.Name
+	hostModel.Alias = form.Alias
 	hostModel.Port = form.Port
 	hostModel.Remark = strings.TrimSpace(form.Remark)
-	isCreate := false
 	oldHostModel := new(models.Host)
-	err = oldHostModel.Find(int(id))
-	if err != nil {
-		return json.CommonFailure("主机不存在")
-	}
-
 	if id > 0 {
+		if err = oldHostModel.Find(id); err != nil {
+			return json.CommonFailure("主机不存在", err)
+		}
 		_, err = hostModel.UpdateBean(id)
 	} else {
-		isCreate = true
-		id, err = hostModel.Create()
+		_, err = hostModel.Create()
 	}
 	if err != nil {
 		return json.CommonFailure("保存失败", err)
 	}
 
-	if !isCreate {
+	if id > 0 {
 		oldAddr := fmt.Sprintf("%s:%d", oldHostModel.Name, oldHostModel.Port)
 		newAddr := fmt.Sprintf("%s:%d", hostModel.Name, hostModel.Port)
 		if oldAddr != newAddr {
@@ -143,11 +146,13 @@ func Store(ctx *macaron.Context, form HostForm) string {
 func Remove(ctx *macaron.Context) string {
 	id, err := strconv.Atoi(ctx.Params(":id"))
 	json := utils.JsonResponse{}
-	if err != nil {
-		return json.CommonFailure("参数错误", err)
+	if err != nil || id <= 0 {
+		return json.CommonFailure("参数错误")
 	}
+	base.ScheduleMu.Lock()
+	defer base.ScheduleMu.Unlock()
 	taskHostModel := new(models.TaskHost)
-	exist, err := taskHostModel.HostIdExist(int16(id))
+	exist, err := taskHostModel.HostIdExist(id)
 	if err != nil {
 		return json.CommonFailure("操作失败", err)
 	}
@@ -156,7 +161,7 @@ func Remove(ctx *macaron.Context) string {
 	}
 
 	hostModel := new(models.Host)
-	err = hostModel.Find(int(id))
+	err = hostModel.Find(id)
 	if err != nil {
 		return json.CommonFailure("主机不存在")
 	}
